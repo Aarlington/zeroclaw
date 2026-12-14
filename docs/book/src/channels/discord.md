@@ -102,6 +102,25 @@ search; the bot still replies normally either way.
 - `reply_min_interval_secs`: a minimum gap between replies to the same person,
   useful if instant responses feel robotic.
 
+## Attachments and reconnects
+
+The built-in channel processes message events in order. It keeps up to 32
+events in memory, including the one being delivered. At capacity, it pauses
+socket reads until a slot opens. Scheduled heartbeats can still run while a
+download, transcription or delivery waits.
+
+Text, audio and binary attachments share a 25 MiB download budget per
+message. Each download has a 30-second timeout. The channel skips files
+that exceed the remaining budget. If no text or usable attachments remain,
+it skips the empty message.
+
+If a download times out, ends early or returns HTTP 429 or a server error,
+the listener supervisor retries with backoff. The channel finishes pending
+messages before it resumes the gateway connection. Later messages can wait
+behind an unavailable file. Check connectivity to the attachment host if
+delivery stalls. Restarting the process or replacing the channel discards
+pending messages.
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |

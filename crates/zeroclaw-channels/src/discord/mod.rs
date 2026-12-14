@@ -49,6 +49,7 @@ mod approval;
 use pending::ComponentIntent;
 
 mod chunk;
+mod inbox;
 pub(crate) use chunk::*;
 
 mod markers;
@@ -126,6 +127,8 @@ pub struct DiscordChannel {
     thread_channels: Arc<AsyncMutex<HashMap<String, Option<String>>>>,
     /// Ephemeral Discord gateway session state for Resume across reconnects.
     gateway_session: Mutex<DiscordGatewaySession>,
+    #[cfg(test)]
+    gateway_preflight_url: Option<String>,
     /// When true, register and serve Discord slash commands (e.g. `/ask`)
     /// over the existing Gateway WebSocket. Default false. (Prototype.)
     /// Construction-time wiring of `DiscordConfig.slash_commands` — config
@@ -151,11 +154,13 @@ pub struct DiscordChannel {
     slash_command_resolver: Option<DiscordSlashCommandResolver>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 struct DiscordGatewaySession {
     session_id: Option<String>,
     resume_gateway_url: Option<String>,
+    // Last dispatch safe to resume after, not necessarily the latest read.
     sequence: Option<i64>,
+    pending: std::collections::VecDeque<inbox::Dispatch>,
 }
 
 impl DiscordChannel {
@@ -194,6 +199,8 @@ impl DiscordChannel {
             approval_timeout_secs: 300,
             thread_channels: Arc::new(AsyncMutex::new(HashMap::new())),
             gateway_session: Mutex::new(DiscordGatewaySession::default()),
+            #[cfg(test)]
+            gateway_preflight_url: None,
             slash_commands: false,
             slash_command_scope: zeroclaw_config::schema::SlashCommandScope::Global,
             pending_interactions: Arc::new(Mutex::new(HashMap::new())),
@@ -316,6 +323,7 @@ impl DiscordChannel {
             self.transcription_manager.as_deref(),
         )
         .await
+        .expect("test attachments")
     }
 
     /// Configure streaming mode for progressive draft updates or multi-message delivery.
@@ -769,6 +777,322 @@ impl DiscordChannel {
         }
     }
 
+    async fn deliver_message_event(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
+        bot_user_id: &str,
+        event: Arc<serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let event_type = event
+            .get("t")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        // MESSAGE_UPDATE / MESSAGE_DELETE / MESSAGE_DELETE_BULK
+        // keep the archive in sync. All three already arrive
+        // under the GUILD_MESSAGES / DIRECT_MESSAGES intents;
+        // agent routing stays MESSAGE_CREATE-only.
+        if event_type == "MESSAGE_UPDATE"
+            || event_type == "MESSAGE_DELETE"
+            || event_type == "MESSAGE_DELETE_BULK"
+        {
+            if let Some(d) = event.get("d") {
+                self.sync_archive_for_message_event(event_type, d, bot_user_id)
+                    .await;
+            }
+            return Ok(());
+        }
+
+        if event_type == "MESSAGE_REACTION_ADD" || event_type == "MESSAGE_REACTION_REMOVE" {
+            if self.reaction_scope != zeroclaw_config::schema::DiscordReactionScope::Off
+                && let Some(d) = event.get("d")
+            {
+                self.handle_reaction_event(event_type, d, bot_user_id).await;
+            }
+            return Ok(());
+        }
+
+        if event_type == "MESSAGE_REACTION_REMOVE_ALL"
+            || event_type == "MESSAGE_REACTION_REMOVE_EMOJI"
+        {
+            if self.reaction_scope != zeroclaw_config::schema::DiscordReactionScope::Off
+                && let Some(d) = event.get("d")
+            {
+                self.sweep_message_reactions(event_type, d).await;
+            }
+            return Ok(());
+        }
+
+        // Only handle MESSAGE_CREATE (opcode 0, type "MESSAGE_CREATE")
+        if event_type != "MESSAGE_CREATE" {
+            return Ok(());
+        }
+
+        let Some(d) = event.get("d") else {
+            return Ok(());
+        };
+
+        let message_type = d
+            .get("type")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if !is_conversational_message_type(message_type) {
+            return Ok(());
+        }
+
+        // Skip messages from the bot itself
+        let author_id = d
+            .get("author")
+            .and_then(|a| a.get("id"))
+            .and_then(|i| i.as_str())
+            .unwrap_or("");
+        if author_id == bot_user_id {
+            return Ok(());
+        }
+
+        // Skip bot messages (unless listen_to_bots is enabled)
+        let author_is_bot = d
+            .get("author")
+            .and_then(|a| a.get("bot"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !self.listen_to_bots && author_is_bot {
+            return Ok(());
+        }
+
+        // Sender validation
+        if !self.is_user_allowed(author_id) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"author_id": author_id})),
+                "ignoring message from unauthorized user"
+            );
+            return Ok(());
+        }
+
+        // Guild allowlist. Empty list = accept all guilds.
+        // DMs have no guild_id, so they always pass through.
+        if !self.guild_ids.is_empty() {
+            let msg_guild = d.get("guild_id").and_then(serde_json::Value::as_str);
+            if let Some(g) = msg_guild
+                && !self.guild_ids.iter().any(|allowed| allowed == g)
+            {
+                return Ok(());
+            }
+        }
+
+        // Channel allowlist. Empty = watch every channel.
+        // Thread messages carry the thread's own channel_id, not the
+        // parent's. When the direct match fails, look up the thread's
+        // parent_id and accept if *that* is in the allowlist.
+        if !self.channel_ids.is_empty() {
+            let msg_channel = d
+                .get("channel_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let parent_id =
+                if !msg_channel.is_empty() && !self.channel_ids.iter().any(|c| c == msg_channel) {
+                    self.thread_parent(&self.http_client(), msg_channel).await
+                } else {
+                    None
+                };
+            if !channel_passes_filter(&self.channel_ids, msg_channel, parent_id.as_deref()) {
+                return Ok(());
+            }
+        }
+
+        // Archive every non-bot message to discord.db when enabled.
+        if let Some(ref archive_mem) = self.archive_memory {
+            let archive_channel_id = d.get("channel_id").and_then(|c| c.as_str()).unwrap_or("");
+            let is_dm_event = d.get("guild_id").is_none();
+            let username = d
+                .get("author")
+                .and_then(|a| a.get("username"))
+                .and_then(|u| u.as_str())
+                .unwrap_or(author_id);
+            let content_raw = d.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            let archive_msg_id = d.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            if !content_raw.is_empty() {
+                let ts = chrono::Utc::now().to_rfc3339();
+                let channel_display = if is_dm_event {
+                    "dm"
+                } else {
+                    archive_channel_id
+                };
+                let atts = d
+                    .get("attachments")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| a.get("url").and_then(|u| u.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let mut mem_content =
+                    format!("@{username} in #{channel_display} at {ts}: {content_raw}");
+                if !atts.is_empty() {
+                    mem_content.push_str(&format!(" [attachments: {atts}]"));
+                }
+                let mem_key = if archive_msg_id.is_empty() {
+                    format!("discord_{}", Uuid::new_v4())
+                } else {
+                    format!("discord_{archive_msg_id}")
+                };
+                let session = if archive_channel_id.is_empty() {
+                    None
+                } else {
+                    Some(archive_channel_id)
+                };
+                if let Err(e) = archive_mem
+                    .store(
+                        &mem_key,
+                        &mem_content,
+                        zeroclaw_memory::MemoryCategory::Custom("discord".to_string()),
+                        session,
+                    )
+                    .await
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "archive store failed"
+                    );
+                }
+            }
+        }
+
+        let content = d.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        // DMs carry no guild_id in the Discord gateway payload. They are
+        // inherently private and implicitly addressed to the bot, so bypass
+        // the mention gate — requiring a @mention in a DM is never correct.
+        let is_dm = d.get("guild_id").is_none();
+        let effective_mention_only = self.mention_only && !is_dm;
+        let atts = d
+            .get("attachments")
+            .and_then(|a| a.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let has_attachments = !atts.is_empty();
+        let Some(clean_content) = admit_discord_message(
+            content,
+            has_attachments,
+            effective_mention_only,
+            bot_user_id,
+        ) else {
+            return Ok(());
+        };
+        let clean_content = match discord_command_after_mention(&clean_content, bot_user_id) {
+            Some(command) => command.to_string(),
+            None => clean_content,
+        };
+
+        let client = self.http_client();
+        let (attachment_text, media_attachments) = process_attachments(
+            atts,
+            &client,
+            self.workspace_dir.as_deref(),
+            self.transcription_manager.as_deref(),
+        )
+        .await?;
+        if clean_content.is_empty() && attachment_text.is_empty() {
+            return Ok(());
+        }
+        let final_content = if attachment_text.is_empty() {
+            clean_content
+        } else {
+            format!("{clean_content}\n\n[Attachments]\n{attachment_text}")
+        };
+
+        let channel_id = d
+            .get("channel_id")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        // Intercept approval replies before forwarding to the agent.
+        if let Some(resolution) = self
+            .resolve_approval_reply(&final_content, author_id, author_is_bot, &channel_id)
+            .await
+            && !matches!(resolution, crate::util::PendingApprovalResolution::NotFound)
+        {
+            return Ok(());
+        }
+
+        let message_id = d.get("id").and_then(|i| i.as_str()).unwrap_or("");
+
+        let thread_ts = if channel_id.is_empty() {
+            None
+        } else if self.thread_parent(&client, &channel_id).await.is_some() {
+            Some(channel_id.clone())
+        } else {
+            None
+        };
+
+        let channel_msg = ChannelMessage {
+            id: if message_id.is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                format!("discord_{message_id}")
+            },
+            sender: author_id.to_string(),
+            reply_target: if channel_id.is_empty() {
+                author_id.to_string()
+            } else {
+                channel_id.clone()
+            },
+            content: final_content,
+            channel: "discord".to_string(),
+            channel_alias: Some(self.alias.clone()),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            interruption_scope_id: thread_ts.clone(),
+            thread_ts,
+            attachments: media_attachments,
+            subject: None,
+
+            ..Default::default()
+        };
+
+        let permit = tx
+            .reserve()
+            .await
+            .map_err(|_| anyhow::Error::msg("Discord receiver closed"))?;
+        if !self.is_user_allowed(author_id) {
+            return Ok(());
+        }
+        permit.send(channel_msg);
+
+        if !message_id.is_empty() && !channel_id.is_empty() {
+            let reaction_channel = DiscordChannel::new(
+                self.bot_token.clone(),
+                self.guild_ids.clone(),
+                self.alias.clone(),
+                Arc::clone(&self.peer_resolver),
+                self.listen_to_bots,
+                self.mention_only,
+            );
+            let reaction_channel_id = channel_id.clone();
+            let reaction_message_id = message_id.to_string();
+            let reaction_emoji = random_discord_ack_reaction().to_string();
+            zeroclaw_spawn::spawn!(async move {
+                if let Err(err) = reaction_channel
+                    .add_reaction(&reaction_channel_id, &reaction_message_id, &reaction_emoji)
+                    .await
+                {
+                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"reaction_message_id": reaction_message_id, "err": err.to_string()})), "failed to add ACK reaction for message");
+                }
+            });
+        }
+
+        Ok(())
+    }
+
     fn http_client(&self) -> reqwest::Client {
         zeroclaw_config::schema::build_channel_proxy_client(
             "channel.discord",
@@ -1216,66 +1540,48 @@ async fn process_attachments(
     client: &reqwest::Client,
     workspace_dir: Option<&Path>,
     transcription_manager: Option<&zeroclaw_providers::transcription::TranscriptionManager>,
-) -> (String, Vec<MediaAttachment>) {
+) -> anyhow::Result<(String, Vec<MediaAttachment>)> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut media: Vec<MediaAttachment> = Vec::new();
 
+    let mut remaining = MESSAGE_ATTACHMENT_BYTES;
+    let mut downloads = Vec::new();
     for att in attachments {
-        let ct = att
-            .get("content_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let name = att
-            .get("filename")
-            .and_then(|v| v.as_str())
-            .unwrap_or("file");
-        let Some(url) = att.get("url").and_then(|v| v.as_str()) else {
+        let Some(url) = att.get("url").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let size = att.get("size").and_then(serde_json::Value::as_u64);
+        let Some(bytes) = download_attachment_bytes(client, url, size, &mut remaining).await?
+        else {
             ::zeroclaw_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"name": name})),
-                "attachment has no url, skipping"
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "skipped unavailable or oversized Discord attachment"
             );
             continue;
         };
+        downloads.push((att, url, bytes));
+    }
 
+    // Do not save or transcribe a partial batch before a later retryable
+    // download fails. A retry through the listener can replay the full event.
+    for (att, url, bytes) in downloads {
+        let ct = att
+            .get("content_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let name = att
+            .get("filename")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("file");
         if ct.starts_with("text/") {
-            match client.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(text) = resp.text().await {
-                        text_parts.push(format!("[{name}]\n{text}"));
-                    }
-                }
-                Ok(resp) => {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"name": name, "status": resp.status().to_string()})), "attachment fetch failed");
-                }
-                Err(e) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(
-                                ::serde_json::json!({"name": name, "error": format!("{}", e)})
-                            ),
-                        "attachment fetch error"
-                    );
-                }
-            }
+            let text =
+                String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+            text_parts.push(format!("[{name}]\n{text}"));
             continue;
         }
-
         let is_audio = is_discord_audio_attachment(ct, name);
-
-        // Audio with channel-level transcription configured: transcribe
-        // inline so the agent receives `[Voice] <transcript>` text rather
-        // than opaque bytes through the media pipeline.
-        let mut downloaded_audio_bytes = None;
         if is_audio && let Some(manager) = transcription_manager {
-            let bytes = match download_attachment_bytes(client, url, name).await {
-                Some(b) => b,
-                None => continue,
-            };
             match manager.transcribe(&bytes, name).await {
                 Ok(text) => {
                     let trimmed = text.trim();
@@ -1308,16 +1614,7 @@ async fn process_attachments(
                     );
                 }
             }
-            downloaded_audio_bytes = Some(bytes);
         }
-
-        let bytes = match downloaded_audio_bytes {
-            Some(b) => b,
-            None => match download_attachment_bytes(client, url, name).await {
-                Some(b) => b,
-                None => continue,
-            },
-        };
 
         // Decide the disposition from the bytes we now hold, so the same
         // provider-loadability contract Telegram uses applies here: an image
@@ -1360,53 +1657,56 @@ async fn process_attachments(
         });
     }
 
-    (text_parts.join("\n---\n"), media)
+    Ok((text_parts.join("\n---\n"), media))
 }
 
-/// Download an attachment URL into memory, with structured warn-logging on
-/// each failure mode. Returns `None` when the attachment should be skipped.
+// One budget across text, audio and binary attachments. Check both the
+// Discord declaration and the HTTP body. Neither is required or authoritative.
+const MESSAGE_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
 async fn download_attachment_bytes(
     client: &reqwest::Client,
     url: &str,
-    name: &str,
-) -> Option<Vec<u8>> {
-    match client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-            Ok(b) => Some(b.to_vec()),
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"name": name, "error": format!("{}", e)})),
-                    "failed to read attachment bytes"
-                );
-                None
-            }
-        },
-        Ok(resp) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(
-                        ::serde_json::json!({"name": name, "status": resp.status().to_string()})
-                    ),
-                "attachment download failed"
-            );
-            None
-        }
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"name": name, "error": format!("{}", e)})),
-                "attachment fetch error"
-            );
-            None
-        }
+    declared: Option<u64>,
+    remaining: &mut usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    if *remaining == 0 || declared.is_some_and(|size| size > *remaining as u64) {
+        return Ok(None);
     }
+
+    let response = match client
+        .get(url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) if error.is_builder() => return Ok(None),
+        Err(error) => return Err(error.without_url().into()),
+    };
+    let status = response.status();
+    if status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+    {
+        anyhow::bail!("Discord attachment download returned {status}");
+    }
+    if !status.is_success()
+        || response
+            .content_length()
+            .is_some_and(|n| n > *remaining as u64)
+    {
+        return Ok(None);
+    }
+
+    let (bytes, truncated) = crate::util::read_response_body_capped(response, *remaining as u64)
+        .await
+        .map_err(|_| anyhow::Error::msg("incomplete Discord attachment body"))?;
+    *remaining -= bytes.len();
+    if truncated {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 async fn save_attachment_bytes_to_workspace(
@@ -2011,10 +2311,17 @@ impl Channel for DiscordChannel {
         let bot_user_id = Self::bot_user_id_from_token(&self.bot_token).unwrap_or_default();
         let mut had_ready = false;
 
-        // Get Gateway URL
+        let mut inbox = inbox::Inbox::new(self, &tx, &bot_user_id);
+        // Resume uses the latest received sequence. Finish retained work first,
+        // without relying on Discord to replay events it already sent.
+        inbox.drain().await?;
+
+        let preflight = "https://discord.com/api/v10/gateway/bot";
+        #[cfg(test)]
+        let preflight = self.gateway_preflight_url.as_deref().unwrap_or(preflight);
         let gw_resp = self
             .http_client()
-            .get("https://discord.com/api/v10/gateway/bot")
+            .get(preflight)
             .header("Authorization", format!("Bot {}", self.bot_token))
             .send()
             .await?;
@@ -2083,7 +2390,10 @@ impl Channel for DiscordChannel {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(41250);
 
-        let mut sequence = session_snapshot.sequence.unwrap_or(-1);
+        let mut sequence = session_snapshot
+            .sequence
+            .filter(|_| can_resume)
+            .unwrap_or(-1);
 
         if can_resume {
             let resume = json!({
@@ -2159,7 +2469,7 @@ impl Channel for DiscordChannel {
 
         let guild_filter = self.guild_ids.clone();
         let channel_filter = self.channel_ids.clone();
-        let archive_memory = self.archive_memory.clone();
+        let mut result = Ok(());
 
         // --- Stall watchdog --------------------------------------------------
         let watchdog = if self.stall_timeout_secs > 0 {
@@ -2190,6 +2500,12 @@ impl Channel for DiscordChannel {
 
         loop {
             tokio::select! {
+                delivered = inbox.deliver_one() => {
+                    if let Err(error) = delivered {
+                        result = Err(error);
+                        break;
+                    }
+                }
                 _ = stall_rx.recv() => {
                     ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "breaking listen loop due to stall watchdog");
                     break;
@@ -2201,7 +2517,7 @@ impl Channel for DiscordChannel {
                         break;
                     }
                 }
-                msg = read.next() => {
+                msg = read.next(), if inbox.can_read() => {
                     let msg = match msg {
                         Some(Ok(Message::Text(t))) => t,
                         Some(Ok(Message::Ping(payload))) => {
@@ -2258,14 +2574,23 @@ impl Channel for DiscordChannel {
                         wd.touch();
                     }
 
-                    // Track sequence number from all dispatch events
-                    if let Some(s) = event.get("s").and_then(serde_json::Value::as_i64) {
-                        sequence = s;
-                        self.gateway_session.lock().sequence = Some(s);
-                    }
-
                     let op = event.get("op").and_then(serde_json::Value::as_u64).unwrap_or(0);
                     let event_type = event.get("t").and_then(|t| t.as_str()).unwrap_or("");
+                    let seq = event.get("s").and_then(serde_json::Value::as_i64);
+                    if op == 0 {
+                        // Heartbeats report the latest received sequence. Resume
+                        // must stop before any undelivered message.
+                        if let Some(s) = seq {
+                            sequence = s;
+                        }
+                        if event_type.starts_with("MESSAGE_") {
+                            inbox.push(event, seq);
+                            continue;
+                        }
+                        if let Some(s) = seq {
+                            inbox.observe(s);
+                        }
+                    }
 
                     match event_type {
                         "READY" => {
@@ -3153,297 +3478,6 @@ impl Channel for DiscordChannel {
                         }
                         continue;
                     }
-                    // MESSAGE_UPDATE / MESSAGE_DELETE / MESSAGE_DELETE_BULK
-                    // keep the archive in sync. All three already arrive
-                    // under the GUILD_MESSAGES / DIRECT_MESSAGES intents;
-                    // agent routing stays MESSAGE_CREATE-only.
-                    if event_type == "MESSAGE_UPDATE"
-                        || event_type == "MESSAGE_DELETE"
-                        || event_type == "MESSAGE_DELETE_BULK"
-                    {
-                        if let Some(d) = event.get("d") {
-                            self.sync_archive_for_message_event(event_type, d, &bot_user_id)
-                                .await;
-                        }
-                        continue;
-                    }
-
-                    if event_type == "MESSAGE_REACTION_ADD"
-                        || event_type == "MESSAGE_REACTION_REMOVE"
-                    {
-                        if self.reaction_scope
-                            != zeroclaw_config::schema::DiscordReactionScope::Off
-                            && let Some(d) = event.get("d")
-                        {
-                            self.handle_reaction_event(event_type, d, &bot_user_id).await;
-                        }
-                        continue;
-                    }
-
-                    if event_type == "MESSAGE_REACTION_REMOVE_ALL"
-                        || event_type == "MESSAGE_REACTION_REMOVE_EMOJI"
-                    {
-                        if self.reaction_scope
-                            != zeroclaw_config::schema::DiscordReactionScope::Off
-                            && let Some(d) = event.get("d")
-                        {
-                            self.sweep_message_reactions(event_type, d).await;
-                        }
-                        continue;
-                    }
-
-                    // Only handle MESSAGE_CREATE (opcode 0, type "MESSAGE_CREATE")
-                    if event_type != "MESSAGE_CREATE" {
-                        continue;
-                    }
-
-                    let Some(d) = event.get("d") else {
-                        continue;
-                    };
-
-                    let message_type = d.get("type").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    if !is_conversational_message_type(message_type) {
-                        continue;
-                    }
-
-                    // Skip messages from the bot itself
-                    let author_id = d.get("author").and_then(|a| a.get("id")).and_then(|i| i.as_str()).unwrap_or("");
-                    if author_id == bot_user_id {
-                        continue;
-                    }
-
-                    // Skip bot messages (unless listen_to_bots is enabled)
-                    let author_is_bot = d.get("author").and_then(|a| a.get("bot")).and_then(serde_json::Value::as_bool).unwrap_or(false);
-                    if !self.listen_to_bots && author_is_bot {
-                        continue;
-                    }
-
-                    // Sender validation
-                    if !self.is_user_allowed(author_id) {
-                        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"author_id": author_id})), "ignoring message from unauthorized user");
-                        continue;
-                    }
-
-                    // Guild allowlist. Empty list = accept all guilds.
-                    // DMs have no guild_id, so they always pass through.
-                    if !guild_filter.is_empty() {
-                        let msg_guild = d.get("guild_id").and_then(serde_json::Value::as_str);
-                        if let Some(g) = msg_guild
-                            && !guild_filter.iter().any(|allowed| allowed == g)
-                        {
-                            continue;
-                        }
-                    }
-
-                    // Channel allowlist. Empty = watch every channel.
-                    // Thread messages carry the thread's own channel_id, not the
-                    // parent's. When the direct match fails, look up the thread's
-                    // parent_id and accept if *that* is in the allowlist.
-                    if !channel_filter.is_empty() {
-                        let msg_channel = d
-                            .get("channel_id")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let parent_id = if !msg_channel.is_empty()
-                            && !channel_filter.iter().any(|c| c == msg_channel)
-                        {
-                            self.thread_parent(&self.http_client(), msg_channel).await
-                        } else {
-                            None
-                        };
-                        if !channel_passes_filter(
-                            &channel_filter,
-                            msg_channel,
-                            parent_id.as_deref(),
-                        ) {
-                            continue;
-                        }
-                    }
-
-                    // Archive every non-bot message to discord.db when enabled.
-                    if let Some(ref archive_mem) = archive_memory {
-                        let archive_channel_id =
-                            d.get("channel_id").and_then(|c| c.as_str()).unwrap_or("");
-                        let is_dm_event = d.get("guild_id").is_none();
-                        let username = d
-                            .get("author")
-                            .and_then(|a| a.get("username"))
-                            .and_then(|u| u.as_str())
-                            .unwrap_or(author_id);
-                        let content_raw =
-                            d.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                        let archive_msg_id =
-                            d.get("id").and_then(|i| i.as_str()).unwrap_or("");
-                        if !content_raw.is_empty() {
-                            let ts = chrono::Utc::now().to_rfc3339();
-                            let channel_display =
-                                if is_dm_event { "dm" } else { archive_channel_id };
-                            let atts = d
-                                .get("attachments")
-                                .and_then(|a| a.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|a| a.get("url").and_then(|u| u.as_str()))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                })
-                                .unwrap_or_default();
-                            let mut mem_content = format!(
-                                "@{username} in #{channel_display} at {ts}: {content_raw}"
-                            );
-                            if !atts.is_empty() {
-                                mem_content.push_str(&format!(" [attachments: {atts}]"));
-                            }
-                            let mem_key = if archive_msg_id.is_empty() {
-                                format!("discord_{}", Uuid::new_v4())
-                            } else {
-                                format!("discord_{archive_msg_id}")
-                            };
-                            let session = if archive_channel_id.is_empty() {
-                                None
-                            } else {
-                                Some(archive_channel_id)
-                            };
-                            if let Err(e) = archive_mem
-                                .store(
-                                    &mem_key,
-                                    &mem_content,
-                                    zeroclaw_memory::MemoryCategory::Custom(
-                                        "discord".to_string(),
-                                    ),
-                                    session,
-                                )
-                                .await
-                            {
-                                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": format!("{}", e)})), "archive store failed");
-                            }
-                        }
-                    }
-
-                    let content = d.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                    // DMs carry no guild_id in the Discord gateway payload. They are
-                    // inherently private and implicitly addressed to the bot, so bypass
-                    // the mention gate — requiring a @mention in a DM is never correct.
-                    let is_dm = d.get("guild_id").is_none();
-                    let effective_mention_only = self.mention_only && !is_dm;
-                    let atts = d
-                        .get("attachments")
-                        .and_then(|a| a.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    let has_attachments = !atts.is_empty();
-                    let Some(clean_content) = admit_discord_message(
-                        content,
-                        has_attachments,
-                        effective_mention_only,
-                        &bot_user_id,
-                    ) else {
-                        continue;
-                    };
-                    let clean_content =
-                        match discord_command_after_mention(&clean_content, &bot_user_id) {
-                            Some(command) => command.to_string(),
-                            None => clean_content,
-                        };
-
-                    let client = self.http_client();
-                    let (attachment_text, media_attachments) = process_attachments(
-                        &atts,
-                        &client,
-                        self.workspace_dir.as_deref(),
-                        self.transcription_manager.as_deref(),
-                    )
-                    .await;
-                    let final_content = if attachment_text.is_empty() {
-                        clean_content
-                    } else {
-                        format!("{clean_content}\n\n[Attachments]\n{attachment_text}")
-                    };
-
-                    let channel_id = d
-                        .get("channel_id")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    // Intercept approval replies before forwarding to the agent.
-                    if let Some(resolution) = self
-                        .resolve_approval_reply(&final_content, author_id, author_is_bot, &channel_id)
-                        .await
-                        && !matches!(
-                            resolution,
-                            crate::util::PendingApprovalResolution::NotFound
-                        )
-                    {
-                        continue;
-                    }
-
-                    let message_id = d.get("id").and_then(|i| i.as_str()).unwrap_or("");
-
-                    if !message_id.is_empty() && !channel_id.is_empty() {
-                        let reaction_channel = DiscordChannel::new(
-                            self.bot_token.clone(),
-                            self.guild_ids.clone(),
-                            self.alias.clone(),
-                            Arc::clone(&self.peer_resolver),
-                            self.listen_to_bots,
-                            self.mention_only,
-                        );
-                        let reaction_channel_id = channel_id.clone();
-                        let reaction_message_id = message_id.to_string();
-                        let reaction_emoji = random_discord_ack_reaction().to_string();
-                        zeroclaw_spawn::spawn!(async move {
-                            if let Err(err) = reaction_channel
-                                .add_reaction(
-                                    &reaction_channel_id,
-                                    &reaction_message_id,
-                                    &reaction_emoji,
-                                )
-                                .await
-                            {
-                                ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"reaction_message_id": reaction_message_id, "err": err.to_string()})), "failed to add ACK reaction for message");
-                            }
-                        });
-                    }
-
-                    let thread_ts = if channel_id.is_empty() {
-                        None
-                    } else if self.thread_parent(&client, &channel_id).await.is_some()
-                    {
-                        Some(channel_id.clone())
-                    } else {
-                        None
-                    };
-
-                    let channel_msg = ChannelMessage {
-                        id: if message_id.is_empty() {
-                            Uuid::new_v4().to_string()
-                        } else {
-                            format!("discord_{message_id}")
-                        },
-                        sender: author_id.to_string(),
-                        reply_target: if channel_id.is_empty() {
-                            author_id.to_string()
-                        } else {
-                            channel_id.clone()
-                        },
-                        content: final_content,
-                        channel: "discord".to_string(),
-                        channel_alias: Some(self.alias.clone()),
-                        timestamp: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
-                        interruption_scope_id: thread_ts.clone(),
-                        thread_ts,
-                        attachments: media_attachments,
-                        subject: None,
-
-                        ..Default::default()};
-
-                    if tx.send(channel_msg).await.is_err() {
-                        break;
-                    }
                 }
             }
         }
@@ -3454,7 +3488,7 @@ impl Channel for DiscordChannel {
             wd.stop().await;
         }
 
-        Ok(())
+        result
     }
 
     async fn health_check(&self) -> bool {
@@ -4453,7 +4487,8 @@ mod tests {
             Some(workspace.path()),
             None,
         )
-        .await;
+        .await
+        .expect("test attachments");
 
         assert_eq!(media.len(), 1, "one attachment in, one envelope out");
         let saved = media[0]
@@ -4536,7 +4571,8 @@ mod tests {
             Some(workspace.path()),
             None,
         )
-        .await;
+        .await
+        .expect("test attachments");
 
         assert_eq!(media.len(), 1, "one attachment in, one envelope out");
         assert_eq!(
@@ -4607,8 +4643,9 @@ mod tests {
         })];
 
         // No workspace: the marker target can only be the (non-reloadable) URL.
-        let (text, media) =
-            process_attachments(&attachments, &reqwest::Client::new(), None, None).await;
+        let (text, media) = process_attachments(&attachments, &reqwest::Client::new(), None, None)
+            .await
+            .expect("test attachments");
 
         assert_eq!(media.len(), 1, "one attachment in, one envelope out");
         assert!(
@@ -4691,7 +4728,8 @@ mod tests {
             Some(blocked_workspace.path()),
             None,
         )
-        .await;
+        .await
+        .expect("test attachments");
 
         assert_eq!(media.len(), 1, "one attachment in, one envelope out");
         assert_eq!(media[0].marker_target(), Some(url.as_str()));
@@ -7130,7 +7168,9 @@ mod tests {
     #[tokio::test]
     async fn process_attachments_empty_list_returns_empty() {
         let client = reqwest::Client::new();
-        let (text, media) = process_attachments(&[], &client, None, None).await;
+        let (text, media) = process_attachments(&[], &client, None, None)
+            .await
+            .expect("test attachments");
         assert!(text.is_empty());
         assert!(media.is_empty());
     }
@@ -7172,8 +7212,9 @@ mod tests {
                 .with_agent_transcription_provider("local_whisper");
 
         let client = reqwest::Client::new();
-        let (text, media) =
-            process_attachments(&attachments, &client, None, Some(&transcription)).await;
+        let (text, media) = process_attachments(&attachments, &client, None, Some(&transcription))
+            .await
+            .expect("test attachments");
 
         assert_eq!(
             text,
@@ -7219,8 +7260,9 @@ mod tests {
                 .with_agent_transcription_provider("local_whisper");
 
         let client = reqwest::Client::new();
-        let (text, media) =
-            process_attachments(&attachments, &client, None, Some(&transcription)).await;
+        let (text, media) = process_attachments(&attachments, &client, None, Some(&transcription))
+            .await
+            .expect("test attachments");
 
         assert_eq!(
             text,
@@ -8155,32 +8197,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn gateway_plaintext_approval_passes_payload_bot_flag() {
-        let src = include_str!("mod.rs");
-        let prod = &src[..src.find("mod tests {").expect("test module present")];
-        let calls: Vec<usize> = prod
-            .match_indices(".resolve_approval_reply(")
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            calls.len(),
-            1,
-            "one production plaintext approval call site"
+    #[tokio::test]
+    async fn gateway_plaintext_approval_passes_payload_bot_flag() {
+        let ch = DiscordChannel::new(
+            String::new(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(|| vec!["peer".to_string()]),
+            true,
+            false,
         );
-        let call = &prod[calls[0]..];
-        let call = &call[..call.find(')').expect("call closes")];
-        assert!(
-            call.contains("author_is_bot"),
-            "the gateway must pass the author's bot flag to approval resolution"
+        let (decision, mut reply) = oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "tok123".to_string(),
+            crate::util::PendingApproval {
+                sender: decision,
+                destination: "c1".to_string(),
+                tool_name: "tool".to_string(),
+            },
         );
-        let derived = prod
-            .find("let author_is_bot = d.get(\"author\").and_then(|a| a.get(\"bot\"))")
-            .expect("author_is_bot is derived from the payload author");
-        assert!(
-            derived < calls[0],
-            "bot flag is derived before the approval check"
-        );
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let mut inbox = inbox::Inbox::new(&ch, &tx, "self");
+        for bot in [true, false] {
+            let event = json!({"t":"MESSAGE_CREATE","d":{
+                "channel_id":"c1","content":"tok123 yes",
+                "author":{"id":"peer","bot":bot}
+            }});
+            inbox.push(event, None);
+            inbox.deliver_one().await.unwrap();
+            assert!(rx.is_empty());
+            if bot {
+                assert!(reply.try_recv().is_err());
+                assert!(ch.pending_approvals.lock().await.contains_key("tok123"));
+            }
+        }
+        assert_eq!(reply.try_recv().unwrap(), ChannelApprovalResponse::Approve);
     }
 
     #[tokio::test]
