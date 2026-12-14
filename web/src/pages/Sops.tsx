@@ -3,6 +3,7 @@ import { AlertTriangle, XCircle, Loader2, Plus, Save, Trash2, X } from 'lucide-r
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Badge, Card, PageHeader, HelpTip } from '@/components/ui';
 import SopCanvas from './SopCanvas';
+import { runLimit, sharedRunLimits } from './sopLimits.logic';
 import { planSopSave, sopErrorText } from './sopSavePlan';
 import MarkdownEditor from '@/components/MarkdownEditor';
 import ToolPicker from '@/components/ToolPicker';
@@ -36,7 +37,7 @@ import {
   sopExecutionModes,
   sopStepKinds,
   type WireRole,
-  type SopSummary,
+  type SopList,
   type SopGraph,
   type RunOverlay,
   type Sop,
@@ -1651,7 +1652,7 @@ function ManualRunPanel({ name, sop }: { name: string; sop: Sop | null }) {
 // mutation lives here; rows link to the addressable member view. Create is an
 // addressable action (/sops/new), not inline state.
 export function SopsList() {
-  const [sops, setSops] = useState<SopSummary[]>([]);
+  const [catalog, setCatalog] = useState<SopList>({ sops: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -1659,7 +1660,7 @@ export function SopsList() {
     let active = true;
     listSops()
       .then((list) => {
-        if (active) setSops(list);
+        if (active) setCatalog(list);
       })
       .catch((e: unknown) => {
         if (active) setError(e instanceof Error ? e.message : String(e));
@@ -1672,11 +1673,25 @@ export function SopsList() {
     };
   }, []);
 
+  const { sops } = catalog;
+  const limits = sharedRunLimits(catalog);
   return (
     <div className="p-6 space-y-6 animate-fade-in">
       <PageHeader
         title={t('sops.title')}
-        description={t('sops.subtitle')}
+        description={limits ? (
+          <span className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <span>{t('sops.shared_limit')}</span>
+            <span>
+              {t('sops.applied')}{' '}
+              <strong className="text-pc-text tabular-nums">{limits.applied ?? t('sops.unavailable')}</strong>
+            </span>
+            <span>
+              {t('sops.configured')}{' '}
+              <strong className="text-pc-text tabular-nums">{limits.configured ?? t('sops.unavailable')}</strong>
+            </span>
+          </span>
+        ) : t('sops.subtitle')}
         actions={
           <Link
             to="/sops/new"
@@ -1707,7 +1722,14 @@ export function SopsList() {
                   to={`/sops/${encodeURIComponent(s.name)}`}
                   className="block rounded px-3 py-2 text-sm text-pc-text hover:bg-pc-elevated"
                 >
-                  <div className="font-medium">{s.name}</div>
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                    <span className="font-medium break-all">{s.name}</span>
+                    {limits && runLimit(s.max_concurrent) !== null ? (
+                      <span className="text-xs text-pc-text-secondary tabular-nums">
+                        {t('sops.definition_limit')} {s.max_concurrent}
+                      </span>
+                    ) : null}
+                  </div>
                   {s.description ? (
                     <div className="truncate text-xs text-pc-text-muted">{s.description}</div>
                   ) : null}

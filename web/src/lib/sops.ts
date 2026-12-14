@@ -77,6 +77,13 @@ export interface SopSummary {
   name: string;
   description: string;
   version: string;
+  max_concurrent?: number;
+}
+
+export interface SopList {
+  sops: SopSummary[];
+  configured_max_concurrent_total?: number;
+  applied_max_concurrent_total?: number | null;
 }
 
 /// One row on the Runs page: a run the engine currently holds (a live run
@@ -112,9 +119,9 @@ export function layoutGeometry(graph: SopGraph): LayoutGeometry {
   return graph.layout.geometry ?? CANONICAL_LAYOUT_GEOMETRY;
 }
 
-export async function listSops(): Promise<SopSummary[]> {
-  const body = await apiFetch<{ sops: SopSummary[] }>('/api/sops');
-  return body.sops ?? [];
+export async function listSops(): Promise<SopList> {
+  const body = await apiFetch<SopList>('/api/sops');
+  return { ...body, sops: body.sops ?? [] };
 }
 
 export async function listRuns(sop?: string): Promise<SopRunSummary[]> {
