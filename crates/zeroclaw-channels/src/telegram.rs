@@ -23,9 +23,8 @@ use zeroclaw_runtime::security::pairing::PairingGuard;
 ///
 /// `getUpdates` long-polls with `timeout: 30`, so even an idle-but-healthy
 /// channel completes an exchange about every 30 seconds. Three times that
-/// leaves room for a slow round trip without letting a blackholed request —
-/// which the default runtime client has no timeout to cut short — keep
-/// reporting the last success indefinitely.
+/// leaves room for a slow round trip. Processing updates can also delay
+/// the next poll, so a previous success must expire independently.
 const POLL_HEALTH_STALE_AFTER: Duration = Duration::from_secs(90);
 
 /// Ceiling on one complete voice-drop notice attempt — both `sendMessage`
@@ -265,6 +264,9 @@ const TELEGRAM_FENCE_CLOSE: &str = "```";
 const TELEGRAM_ACK_REACTIONS: &[&str] = &["⚡️", "👌", "👀", "🔥", "👍"];
 const TELEGRAM_MEDIA_GROUP_SETTLE_DELAY: Duration = Duration::from_millis(700);
 const TELEGRAM_IDLE_POLL_TIMEOUT_SECS: u64 = 30;
+/// Allow the full server long poll plus time to connect and read the reply.
+const TELEGRAM_INBOUND_TIMEOUT: Duration =
+    Duration::from_secs(TELEGRAM_IDLE_POLL_TIMEOUT_SECS + 30);
 const TELEGRAM_PENDING_MEDIA_GROUP_POLL_TIMEOUT_SECS: u64 = 1;
 const TELEGRAM_POLL_LIMIT: usize = 100;
 
@@ -2227,8 +2229,8 @@ pub struct TelegramChannel {
     /// rejecting endpoint, without issuing a probe of its own.
     ///
     /// The timestamp is load-bearing: a success is only evidence for as long as
-    /// [`POLL_HEALTH_STALE_AFTER`], because a request that blackholes leaves the
-    /// previous success sitting here forever.
+    /// [`POLL_HEALTH_STALE_AFTER`], because the listener can spend longer than
+    /// that processing an update before it polls again.
     poll_health: Mutex<Option<(bool, tokio::time::Instant)>>,
     /// Base URL for the Telegram Bot API. Defaults to `https://api.telegram.org`.
     /// Override for local Bot API servers or testing.
@@ -2262,6 +2264,9 @@ pub struct TelegramChannel {
     /// tool approval prompt before auto-denying. Configurable via
     /// `channels.telegram.approval_timeout_secs`. Default: 120.
     approval_timeout_secs: u64,
+    /// Total poll and lookup deadline, also used for download inactivity. Tests can
+    /// shorten it without changing the proxy client or the server long poll.
+    inbound_timeout: Duration,
     /// Bound on one complete voice-drop notice attempt. Always
     /// [`VOICE_DROP_NOTICE_TIMEOUT`] in production; tests shrink it so a
     /// stalled-notice regression does not have to wait out the real ceiling.
@@ -3904,6 +3909,7 @@ impl TelegramChannel {
             pending_approvals: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             pending_model_pickers: tokio::sync::Mutex::new(HashMap::new()),
             approval_timeout_secs: 120,
+            inbound_timeout: TELEGRAM_INBOUND_TIMEOUT,
             voice_drop_notice_timeout: VOICE_DROP_NOTICE_TIMEOUT,
             reaction_clear_timeout: REACTION_CLEAR_TIMEOUT,
             ack_reactions_in_flight: Mutex::new(HashMap::new()),
@@ -6435,8 +6441,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .get(&url)
             .query(&[("file_id", file_id)])
+            .timeout(self.inbound_timeout)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
         {
             Ok(r) => r,
             // A transport failure says nothing about the file id.
@@ -6466,18 +6474,32 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// Download a file from the Telegram CDN.
     async fn download_file(&self, file_path: &str) -> anyhow::Result<Vec<u8>> {
         let url = format!("{}/file/bot{}/{file_path}", self.api_base, self.bot_token);
-        let resp = self
-            .http_client()
-            .get(&url)
-            .send()
+        let request = self.http_client().get(&url);
+        let mut resp = tokio::time::timeout(self.inbound_timeout, request.send())
             .await
+            .context("Telegram file download stalled before headers")?
+            .map_err(reqwest::Error::without_url)
             .context("Failed to download Telegram file")?;
 
         if !resp.status().is_success() {
             anyhow::bail!("Telegram file download failed: {}", resp.status());
         }
 
-        Ok(resp.bytes().await?.to_vec())
+        // A slow transfer can outlast a poll. Only received bytes reset the
+        // idle deadline. Never hand a partially read file to the caller.
+        let mut data = Vec::new();
+        let mut deadline = tokio::time::Instant::now() + self.inbound_timeout;
+        while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
+            .await
+            .context("Telegram file download stalled while reading the body")?
+            .map_err(reqwest::Error::without_url)?
+        {
+            if !chunk.is_empty() {
+                data.extend_from_slice(&chunk);
+                deadline = tokio::time::Instant::now() + self.inbound_timeout;
+            }
+        }
+        Ok(data)
     }
 
     /// Extract (file_id, duration) from a voice or audio message.
@@ -10253,7 +10275,15 @@ impl Channel for TelegramChannel {
                 "timeout": 0,
                 "allowed_updates": ["message", "callback_query"]
             });
-            match self.http_client().post(&url).json(&probe).send().await {
+            match self
+                .http_client()
+                .post(&url)
+                .json(&probe)
+                .timeout(self.inbound_timeout)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+            {
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -10391,7 +10421,15 @@ impl Channel for TelegramChannel {
                 "allowed_updates": ["message", "callback_query"]
             });
 
-            let resp = match self.http_client().post(&url).json(&body).send().await {
+            let resp = match self
+                .http_client()
+                .post(&url)
+                .json(&body)
+                .timeout(self.inbound_timeout)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+            {
                 Ok(r) => r,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -10510,8 +10548,7 @@ Ensure only one `zeroclaw` process is using this bot token."
             Some((false, _)) => ListenerHealth::Unhealthy,
             Some((true, at)) if at.elapsed() < POLL_HEALTH_STALE_AFTER => ListenerHealth::Healthy,
             // The last exchange succeeded, but nothing has completed since.
-            // A blackholed request keeps `listen()` alive with no timeout to
-            // end it, so the stale success must stop counting as evidence.
+            // A slow update can outlast the freshness window between polls.
             Some((true, _)) => ListenerHealth::Unhealthy,
         })
     }
@@ -15935,10 +15972,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn listener_health_expires_a_success_that_stops_being_evidence() {
         // `getUpdates` long-polls with `timeout: 30`, so a working listener
-        // completes an exchange every ~30s even when idle. The default runtime
-        // client has no request timeout, so a blackholed poll leaves the last
-        // success sitting in the channel with nothing to end it. After
-        // POLL_HEALTH_STALE_AFTER that success stops being evidence.
+        // completes an exchange every ~30s even when idle. After
+        // POLL_HEALTH_STALE_AFTER a previous success stops being evidence.
         let channel = TelegramChannel::new(
             "fake-token".into(),
             "telegram_test_alias",
@@ -23753,31 +23788,149 @@ mod tests {
         }
     }
 
+    // Wiremock delays the entire response. Use a loopback socket to deliver
+    // headers immediately, then control when each part of the body arrives.
+    async fn download_with_paced_body(stall: bool) -> anyhow::Result<Vec<u8>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut channel = TelegramChannel::new(
+            "fixture".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".to_string()]),
+            false,
+        )
+        .with_mock_api_base(format!("http://{}", listener.local_addr()?));
+        channel.inbound_timeout = Duration::from_secs(2);
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\na")
+                .await
+                .unwrap();
+            if stall {
+                std::future::pending::<()>().await;
+            }
+            for byte in b"bcde" {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                if socket.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::time::timeout(LISTEN_HANG_GUARD, async {
+            tokio::select! {
+                result = channel.download_file("documents/report.pdf") => result,
+                _ = server => unreachable!(),
+            }
+        })
+        .await
+        .expect("a stalled body must time out")
+    }
+
+    #[tokio::test]
+    async fn download_deadline_allows_continuous_progress() {
+        assert_eq!(download_with_paced_body(false).await.unwrap(), b"abcde");
+    }
+
+    #[tokio::test]
+    async fn download_deadline_rejects_an_incomplete_body() {
+        let err = download_with_paced_body(true).await.unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>(), "{err}");
+        assert!(!format!("{err:#}").contains("fixture"));
+    }
+
     /// A transient failure downloading an attachment (`getFile` 500) must
     /// leave the offset un-advanced so the next poll re-fetches the same
     /// update; once the download succeeds, the offset advances past it.
     #[tokio::test]
     async fn listen_retries_transient_download_failure_at_same_offset_then_advances() {
-        use wiremock::matchers::{method, path_regex};
+        assert_attachment_retry(InboundFailure::ServerError).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_file_lookup_retries_without_advancing() {
+        assert_attachment_retry(InboundFailure::Lookup).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_download_retries_without_advancing() {
+        assert_attachment_retry(InboundFailure::Download).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_startup_probe_recovers() {
+        assert_attachment_retry(InboundFailure::Probe).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_long_poll_retries_without_advancing() {
+        assert_attachment_retry(InboundFailure::Poll).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum InboundFailure {
+        ServerError,
+        Probe,
+        Poll,
+        Lookup,
+        Download,
+    }
+
+    async fn assert_attachment_retry(failure: InboundFailure) {
+        use wiremock::matchers::{body_partial_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let mock_server = MockServer::start().await;
-        mount_telegram_startup_probe(&mock_server).await;
-
-        let uid = 1_000;
-        let update = telegram_document_update(uid, 5, 555, "alice", "file123", "report.pdf");
-
-        mount_telegram_get_updates(&mock_server, 0, serde_json::json!([update])).await;
-
-        // First getFile attempt fails transiently; the retry succeeds.
-        Mock::given(method("GET"))
-            .and(path_regex(r"/bot[^/]+/getFile$"))
-            .respond_with(ResponseTemplate::new(500))
+        let lookup = r"/bot[^/]+/getFile$";
+        let download = r"^/file/bot[^/]+/.*$";
+        let first = match failure {
+            InboundFailure::Probe | InboundFailure::Poll => {
+                let timeout = if matches!(failure, InboundFailure::Probe) {
+                    0
+                } else {
+                    TELEGRAM_IDLE_POLL_TIMEOUT_SECS
+                };
+                Mock::given(method("POST"))
+                    .and(path_regex(r"/bot[^/]+/getUpdates$"))
+                    .and(body_partial_json(
+                        serde_json::json!({"offset": 0, "timeout": timeout}),
+                    ))
+            }
+            InboundFailure::ServerError | InboundFailure::Lookup => {
+                Mock::given(method("GET")).and(path_regex(lookup))
+            }
+            InboundFailure::Download => Mock::given(method("GET")).and(path_regex(download)),
+        };
+        let response = if matches!(failure, InboundFailure::ServerError) {
+            ResponseTemplate::new(500)
+        } else {
+            ResponseTemplate::new(200).set_delay(LISTEN_HANG_GUARD * 2)
+        };
+        first
+            .respond_with(response)
+            .with_priority(1)
             .up_to_n_times(1)
+            .expect(1)
             .mount(&mock_server)
             .await;
+        mount_telegram_startup_probe(&mock_server).await;
+        let uid = 1_000;
+        let update = telegram_document_update(uid, 5, 555, "alice", "file123", "report.pdf");
+        let following = telegram_text_update(uid + 1, 6, 555, "alice", "after the file");
+        mount_telegram_get_updates(&mock_server, 0, serde_json::json!([update, following])).await;
+
         Mock::given(method("GET"))
-            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .and(path_regex(lookup))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true,
                 "result": {"file_path": "documents/report.pdf"}
@@ -23786,25 +23939,27 @@ mod tests {
             .await;
 
         Mock::given(method("GET"))
-            .and(path_regex(r"^/file/bot[^/]+/.*$"))
+            .and(path_regex(download))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"pdf bytes".to_vec()))
             .mount(&mock_server)
             .await;
 
         // Keep the loop fed once the offset advances past the update.
-        mount_telegram_get_updates(&mock_server, uid + 1, serde_json::json!([])).await;
+        mount_telegram_get_updates(&mock_server, uid + 2, serde_json::json!([])).await;
 
         let workspace = tempfile::tempdir().unwrap();
-        let ch = Arc::new(
-            TelegramChannel::new(
-                "test-token".into(),
-                "telegram_test_alias",
-                Arc::new(|| vec!["alice".to_string()]),
-                false,
-            )
-            .with_mock_api_base(mock_server.uri())
-            .with_workspace_dir(workspace.path().to_path_buf()),
-        );
+        let mut channel = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".to_string()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri())
+        .with_workspace_dir(workspace.path().to_path_buf());
+        if !matches!(failure, InboundFailure::ServerError) {
+            channel.inbound_timeout = Duration::from_secs(2);
+        }
+        let ch = Arc::new(channel);
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let listen_ch = ch.clone();
@@ -23820,29 +23975,44 @@ mod tests {
             msg.content
         );
 
+        let following = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("the next update must follow the attachment")
+            .unwrap();
+        assert_eq!(following.content, "after the file");
+
         let main_loop_bodies = telegram_main_loop_getupdates_bodies(&mock_server).await;
+        // A stalled startup probe retries before entering the main loop.
+        let attempts = if matches!(failure, InboundFailure::Probe) {
+            1
+        } else {
+            2
+        };
         assert!(
-            main_loop_bodies.len() >= 2,
-            "expected at least 2 main-loop getUpdates requests (initial attempt + retry), got {}",
+            main_loop_bodies.len() >= attempts,
+            "expected at least {attempts} main-loop getUpdates requests (initial attempt + retry), got {}",
             main_loop_bodies.len()
         );
-        for body in &main_loop_bodies[..2] {
+        for body in &main_loop_bodies[..attempts] {
             assert_eq!(
                 body.get("offset").and_then(serde_json::Value::as_i64),
                 Some(0),
-                "offset must not advance while the download keeps failing transiently"
+                "offset must not advance on a transient failure"
             );
         }
 
         telegram_expect_main_loop_offset(
             &mock_server,
-            uid + 1,
+            uid + 2,
             LISTEN_HANG_GUARD,
             "past the update whose retry succeeded",
         )
         .await;
 
         handle.abort();
+        let _ = handle.await;
+        assert!(rx.try_recv().is_err());
+        mock_server.verify().await;
     }
 
     /// If the channel receiver is dropped mid-batch (after the first update
