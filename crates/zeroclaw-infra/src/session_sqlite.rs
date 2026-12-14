@@ -1282,29 +1282,27 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn cleanup_stale(&self, ttl_hours: u32) -> std::io::Result<usize> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
         let cutoff = (Utc::now() - Duration::hours(i64::from(ttl_hours))).to_rfc3339();
 
-        // Find stale sessions
-        let stale_keys: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT session_key FROM session_metadata WHERE last_activity < ?1")
-                .map_err(std::io::Error::other)?;
-            let rows = stmt
-                .query_map(params![cutoff], |row| row.get(0))
-                .map_err(std::io::Error::other)?;
-            rows.filter_map(|r| r.ok()).collect()
-        };
-
-        let count = stale_keys.len();
-        for key in &stale_keys {
-            let _ = conn.execute("DELETE FROM sessions WHERE session_key = ?1", params![key]);
-            let _ = conn.execute(
-                "DELETE FROM session_metadata WHERE session_key = ?1",
-                params![key],
-            );
-        }
-
+        // Keep the same set of expired sessions for both deletes, including
+        // sessions with no messages. Only count committed metadata removals.
+        tx.execute(
+            "DELETE FROM sessions WHERE session_key IN
+             (SELECT session_key FROM session_metadata WHERE last_activity < ?1)",
+            params![cutoff],
+        )
+        .map_err(std::io::Error::other)?;
+        let count = tx
+            .execute(
+                "DELETE FROM session_metadata WHERE last_activity < ?1",
+                params![cutoff],
+            )
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
         Ok(count)
     }
 
@@ -2222,6 +2220,62 @@ mod tests {
         );
         assert_eq!(hits(&backend, "originaltoken"), ["control"]);
         assert_eq!(indexed(&backend, "originaltoken"), 1);
+    }
+
+    #[test]
+    fn cleanup_stale_rolls_back_the_batch_on_either_delete_failure() {
+        for table in ["sessions", "session_metadata"] {
+            let tmp = TempDir::new().unwrap();
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            let observer = SqliteSessionBackend::new(tmp.path()).unwrap();
+            for key in ["old1", "old2", "fresh"] {
+                backend
+                    .append(key, &ChatMessage::user("ttlmarker"))
+                    .unwrap();
+            }
+            backend
+                .append("old1", &ChatMessage::assistant("more"))
+                .unwrap();
+            backend.set_session_agent_alias("empty", "default").unwrap();
+            {
+                let conn = backend.conn.lock();
+                let old = (Utc::now() - Duration::hours(100)).to_rfc3339();
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE session_metadata SET last_activity = ?1 WHERE session_key != 'fresh'",
+                        params![old],
+                    ).unwrap(),
+                    3
+                );
+                conn.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_expiry BEFORE DELETE ON {table}
+                     WHEN OLD.session_key = 'old2'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated expiry failure');
+                     END;"
+                ))
+                .unwrap();
+            }
+            let failure = backend.cleanup_stale(48);
+            assert!(failure.is_err(), "{table}: {failure:?}");
+            assert_eq!(observer.list_sessions().len(), 4);
+            assert_eq!(observer.try_load("old1").unwrap().len(), 2);
+            assert_eq!(observer.try_load("old2").unwrap().len(), 1);
+            let query = SessionQuery {
+                keyword: Some("ttlmarker".into()),
+                limit: Some(10),
+            };
+            assert_eq!(observer.search(&query).len(), 3);
+
+            assert_eq!(observer.cleanup_stale(48).unwrap(), 3);
+            assert_eq!(observer.cleanup_stale(48).unwrap(), 0);
+            assert_eq!(backend.list_sessions(), ["fresh"]);
+            for key in ["old1", "old2"] {
+                assert!(backend.try_load(key).unwrap().is_empty());
+            }
+            assert_eq!(backend.try_load("fresh").unwrap().len(), 1);
+            assert_eq!(backend.search(&query).len(), 1);
+        }
     }
 
     #[test]
