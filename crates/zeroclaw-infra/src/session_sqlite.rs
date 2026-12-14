@@ -1013,9 +1013,15 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn append(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()> {
-        let conn = self.conn.lock();
-        let now = Utc::now().to_rfc3339();
-        Self::append_on(&conn, session_key, message, &now).map_err(std::io::Error::other)
+        let mut conn = self.conn.lock();
+        // Take the writer lock up front, as in append_authorized. A deferred
+        // transaction can fail its first write during concurrent store opens.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)
     }
 
     fn append_authorized(
@@ -2247,6 +2253,54 @@ mod tests {
         let sessions = backend.list_sessions();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0], "new_session");
+    }
+
+    #[test]
+    fn append_rolls_back_the_message_when_metadata_fails() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("existing", &ChatMessage::user("first"))
+            .unwrap();
+        let observer = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .conn
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_new BEFORE INSERT ON session_metadata
+                 WHEN NEW.session_key = 'new'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated append failure');
+                 END;
+                 CREATE TEMP TRIGGER fail_update BEFORE UPDATE OF message_count ON session_metadata
+                 WHEN NEW.session_key = 'existing'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated append failure');
+                 END;",
+            )
+            .unwrap();
+        let message = ChatMessage::user("retrymarker");
+        for (key, previous) in [("existing", 1), ("new", 0)] {
+            let error = backend.append(key, &message).unwrap_err();
+            assert!(error.to_string().contains("simulated append failure"));
+            assert_eq!(observer.try_load(key).unwrap().len(), previous, "{key}");
+            assert_eq!(
+                observer
+                    .get_session_metadata(key)
+                    .map(|meta| meta.message_count),
+                (previous != 0).then_some(previous)
+            );
+
+            // A retry on a separate connection must store exactly one copy.
+            observer.append(key, &message).unwrap();
+            let messages = backend.try_load(key).unwrap();
+            assert_eq!(messages.len(), previous + 1);
+            assert_eq!(messages.last().unwrap().content, "retrymarker");
+            assert_eq!(
+                backend.get_session_metadata(key).unwrap().message_count,
+                messages.len()
+            );
+        }
     }
 
     #[test]
