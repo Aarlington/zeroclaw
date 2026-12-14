@@ -40,6 +40,10 @@ const POLL_HEALTH_STALE_AFTER: Duration = Duration::from_secs(90);
 /// notice is abandoned, not retried.
 const VOICE_DROP_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound the two setup exchanges that run before long polling. Neither
+/// needs the server-side wait allowed for getUpdates.
+const TELEGRAM_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Ceiling on one `remove_reaction` clear. The clear runs while the
 /// orchestrator still holds the conversation permit, and
 /// `build_channel_proxy_client` sets no request timeout, so this bounds both
@@ -5726,13 +5730,22 @@ impl TelegramChannel {
             }
         }
 
-        match self.fetch_bot_username().await {
-            Ok(username) => {
+        let lookup = tokio::time::timeout(TELEGRAM_SETUP_TIMEOUT, self.fetch_bot_username()).await;
+        match lookup {
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    "Telegram bot identity lookup timed out"
+                );
+                None
+            }
+            Ok(Ok(username)) => {
                 let mut cache = self.bot_username.lock();
                 *cache = Some(username.clone());
                 Some(username)
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5810,6 +5823,10 @@ impl TelegramChannel {
     fn normalize_incoming_content(text: &str, _bot_username: &str) -> Option<String> {
         let trimmed = text.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn awaiting_bot_identity(&self, message: &serde_json::Value) -> bool {
+        self.mention_only && Self::is_group_message(message) && self.bot_username.lock().is_none()
     }
 
     fn is_group_message(message: &serde_json::Value) -> bool {
@@ -6842,6 +6859,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let Some(sender_identity) = self.allowed_attachment_sender(anchor_message) else {
             return UpdateDisposition::SkipPermanent;
         };
+
+        if self.awaiting_bot_identity(anchor_message) {
+            return UpdateDisposition::RetryTransient;
+        }
 
         // Caption aggregation spans the whole album -- materialized members and
         // text-only ones -- merged in `message_id` order before dedup + join.
@@ -9032,6 +9053,16 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return UpdateOutcome::Advanced;
         }
 
+        // A missing getMe result is temporary. Do not treat it as a failed
+        // mention check or charge a voice message for a transcription attempt.
+        if update
+            .get("message")
+            .is_some_and(|message| self.awaiting_bot_identity(message))
+        {
+            tokio::time::sleep(Duration::from_secs(Self::TRANSIENT_RETRY_DELAY_SECS)).await;
+            return UpdateOutcome::StopBatch;
+        }
+
         // `parse_update_message` handles text messages and has no fallible
         // I/O, so its `None` always means "not applicable", fall through to
         // the voice parser next. The voice and attachment parsers can
@@ -10332,7 +10363,16 @@ impl Channel for TelegramChannel {
             "Startup probe succeeded; entering main long-poll loop."
         );
 
-        self.register_bot_commands().await;
+        if tokio::time::timeout(TELEGRAM_SETUP_TIMEOUT, self.register_bot_commands())
+            .await
+            .is_err()
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Telegram command registration timed out, continuing to poll"
+            );
+        }
 
         loop {
             if self.mention_only {
@@ -24141,6 +24181,121 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn listener_setup_stalled_commands_do_not_prevent_polling() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        mount_telegram_startup_probe(&server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
+            .respond_with(ResponseTemplate::new(200).set_delay(LISTEN_HANG_GUARD * 2))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let private = telegram_text_update(1, 21, 555, "alice", "after setup");
+        mount_telegram_get_updates(&server, 0, serde_json::json!([private])).await;
+        mount_telegram_get_updates(&server, 2, serde_json::json!([])).await;
+        let channel = TelegramChannel::new(
+            "fixture".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".to_string()]),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let handle = zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("command registration blocked the first long poll")
+            .unwrap();
+        assert_eq!(msg.content, "after setup");
+        telegram_expect_main_loop_offset(&server, 2, LISTEN_HANG_GUARD, "after setup").await;
+        handle.abort();
+        let _ = handle.await;
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn listener_setup_retries_unresolved_mentions_in_order() {
+        use wiremock::matchers::{body_partial_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (priority, response) in [
+            (
+                1,
+                ResponseTemplate::new(200).set_delay(LISTEN_HANG_GUARD * 2),
+            ),
+            (2, ResponseTemplate::new(503)),
+            (
+                3,
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "result": {"id": 4242, "username": "testbot"}
+                })),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/bot[^/]+/getMe$"))
+                .respond_with(response)
+                .with_priority(priority)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let first = telegram_text_update(1, 21, 555, "alice", "first");
+        let mut group =
+            telegram_group_text_update(-100001, None, false, "alice", 42, "@testbot help");
+        group["update_id"] = serde_json::json!(2);
+        let last = telegram_text_update(3, 23, 555, "alice", "last");
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getUpdates$"))
+            .and(body_partial_json(
+                serde_json::json!({"timeout": 0, "offset": 0}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": [first, group, last]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_telegram_get_updates(&server, 2, serde_json::json!([group, last])).await;
+        mount_telegram_get_updates(&server, 4, serde_json::json!([])).await;
+        let channel = TelegramChannel::new(
+            "fixture".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".to_string()]),
+            true,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let handle = zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+        for expected in ["first", "@testbot help", "last"] {
+            let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+                .await
+                .expect("identity lookup blocked delivery")
+                .unwrap();
+            assert_eq!(msg.content, expected);
+        }
+        telegram_expect_main_loop_offset(&server, 4, LISTEN_HANG_GUARD, "after identity recovery")
+            .await;
+        handle.abort();
+        let _ = handle.await;
+        let polls = telegram_main_loop_getupdates_bodies(&server).await;
+        let offsets: Vec<_> = polls
+            .iter()
+            .map(|body| body["offset"].as_i64().unwrap())
+            .collect();
+        assert!(
+            offsets.starts_with(&[2, 2, 4]),
+            "unexpected offsets {offsets:?}"
+        );
+        assert!(rx.try_recv().is_err());
+        server.verify().await;
+    }
+
     /// A restart's startup probe (`getUpdates` with `"timeout": 0`) can come
     /// back with updates that queued up on Telegram's side while the
     /// listener was down. Those updates must go through the same
@@ -26670,7 +26825,6 @@ mod tests {
         )
         .with_mock_api_base(server.uri())
         .with_workspace_dir(workspace.path().to_path_buf());
-        *channel.bot_username.lock() = Some("mybot".to_string());
 
         // The photo has NO caption; the mention lives only on the video.
         let photo = serde_json::json!({
@@ -26708,6 +26862,14 @@ mod tests {
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
 
+        assert!(matches!(
+            channel
+                .try_parse_media_group_with_unsupported(&batch.updates, &batch.unsupported)
+                .await,
+            UpdateDisposition::RetryTransient
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        *channel.bot_username.lock() = Some("mybot".to_string());
         let msg = expect_parsed_media_group(
             channel
                 .try_parse_media_group_with_unsupported(&batch.updates, &batch.unsupported)
