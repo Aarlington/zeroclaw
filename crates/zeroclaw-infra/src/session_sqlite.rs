@@ -1303,15 +1303,16 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {
-        let conn = self.conn.lock();
-
-        conn.execute(
-            "DELETE FROM sessions WHERE session_key = ?1",
-            params![session_key],
-        )
-        .map_err(std::io::Error::other)?;
-
-        let count = conn.changes() as usize;
+        let mut connection = self.conn.lock();
+        let conn = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let count = conn
+            .execute(
+                "DELETE FROM sessions WHERE session_key = ?1",
+                params![session_key],
+            )
+            .map_err(std::io::Error::other)?;
 
         // Reset trim_breadcrumb to NULL (unrecorded) regardless of whether
         // any rows were deleted: a reset transcript has no synthetic marker,
@@ -1324,6 +1325,7 @@ impl SessionBackend for SqliteSessionBackend {
         )
         .map_err(std::io::Error::other)?;
 
+        conn.commit().map_err(std::io::Error::other)?;
         Ok(count)
     }
 
@@ -2264,6 +2266,59 @@ mod tests {
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].message_count, 0);
         assert_eq!(meta[0].name.as_deref(), Some("My Session"));
+    }
+
+    #[test]
+    fn clear_messages_rolls_back_transcript_and_search_on_metadata_failure() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("s1", &ChatMessage::user("resetmarker"))
+            .unwrap();
+        backend.set_session_trim_breadcrumb("s1", false).unwrap();
+        let query = SessionQuery {
+            keyword: Some("resetmarker".into()),
+            limit: Some(10),
+        };
+        assert_eq!(backend.search(&query).len(), 1);
+        backend
+            .conn
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_reset BEFORE UPDATE OF trim_breadcrumb ON session_metadata
+                 WHEN NEW.session_key = 's1'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated reset failure');
+                 END;",
+            )
+            .unwrap();
+        let error = backend.clear_messages("s1").unwrap_err();
+        assert!(error.to_string().contains("simulated reset failure"));
+        drop(backend);
+
+        // A new connection sees the committed state and has no failure trigger.
+        let reopened = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let messages = reopened.try_load("s1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "resetmarker");
+        assert_eq!(
+            reopened.get_session_metadata("s1").unwrap().message_count,
+            1
+        );
+        assert_eq!(
+            reopened.get_session_trim_breadcrumb("s1").unwrap(),
+            Some(false)
+        );
+        assert_eq!(reopened.search(&query).len(), 1);
+
+        assert_eq!(reopened.clear_messages("s1").unwrap(), 1);
+        assert!(reopened.try_load("s1").unwrap().is_empty());
+        assert!(reopened.search(&query).is_empty());
+        assert_eq!(
+            reopened.get_session_metadata("s1").unwrap().message_count,
+            0
+        );
+        assert_eq!(reopened.get_session_trim_breadcrumb("s1").unwrap(), None);
     }
 
     #[test]
