@@ -3,7 +3,7 @@ import { AlertTriangle, XCircle, Loader2, Plus, Save, Trash2, X } from 'lucide-r
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Badge, Card, PageHeader, HelpTip } from '@/components/ui';
 import SopCanvas from './SopCanvas';
-import { planSopSave, sopErrorText } from './sopSavePlan';
+import { hasUnsafeSopNumber, planSopSave, sopErrorText } from './sopSavePlan';
 import MarkdownEditor from '@/components/MarkdownEditor';
 import ToolPicker from '@/components/ToolPicker';
 import { PlannedCallsEditor } from '@/components/SopCalls';
@@ -1321,6 +1321,7 @@ function DecisionEditor({
 function DraftSidebar({
   draft,
   saving,
+  unsafeNumber,
   saveError,
   selectedStep,
   selectedTrigger,
@@ -1340,6 +1341,7 @@ function DraftSidebar({
 }: {
   draft: Sop;
   saving: boolean;
+  unsafeNumber: boolean;
   saveError: string | null;
   selectedStep: number | null;
   selectedTrigger: number | null;
@@ -1372,7 +1374,7 @@ function DraftSidebar({
           <button
             type="button"
             onClick={onSave}
-            disabled={saving}
+            disabled={saving || unsafeNumber}
             className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-sm text-[#0b1220] hover:bg-pc-accent-light disabled:opacity-50"
           >
             {saving ? (
@@ -1384,7 +1386,11 @@ function DraftSidebar({
           </button>
         </div>
       </div>
-      {saveError ? <div className="text-sm text-status-error">{saveError}</div> : null}
+      {unsafeNumber ? (
+        <div role="alert" className="text-sm text-status-error">{t('sops.unsafe_number')}</div>
+      ) : saveError ? (
+        <div className="text-sm text-status-error">{saveError}</div>
+      ) : null}
       <TextField
         label={t('sops.field_name')}
         value={draft.name}
@@ -1851,6 +1857,7 @@ export function SopEditor() {
   const navigate = useNavigate();
 
   const [draft, setDraft] = useState<Sop | null>(loadStoredDraft);
+  const unsafeNumber = useMemo(() => hasUnsafeSopNumber(draft), [draft]);
   const [editingName, setEditingName] = useState<string | null>(loadStoredEditingName);
   const [draftGraph, setDraftGraph] = useState<SopGraph | null>(null);
   // Undo stack of pre-mutation draft snapshots. Every canvas edit (wire
@@ -1894,7 +1901,8 @@ export function SopEditor() {
   }, [editingRoute]);
 
   useEffect(() => {
-    storeDraft(draft);
+    // Keep the last safe draft and its original name together until corrected.
+    if (!unsafeNumber) storeDraft(draft);
     if (!draft) return;
     const warn = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -1902,11 +1910,11 @@ export function SopEditor() {
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [draft]);
+  }, [draft, unsafeNumber]);
 
   useEffect(() => {
-    storeEditingName(draft ? editingName : null);
-  }, [draft, editingName]);
+    if (!unsafeNumber) storeEditingName(draft ? editingName : null);
+  }, [draft, editingName, unsafeNumber]);
 
   useEffect(() => {
     let active = true;
@@ -2075,7 +2083,7 @@ export function SopEditor() {
   );
 
   useEffect(() => {
-    if (!draft) {
+    if (!draft || unsafeNumber) {
       setDraftGraph(null);
       return;
     }
@@ -2090,7 +2098,7 @@ export function SopEditor() {
     return () => {
       active = false;
     };
-  }, [draft]);
+  }, [draft, unsafeNumber]);
 
   useEffect(() => {
     if (!draft) {
@@ -2121,7 +2129,7 @@ export function SopEditor() {
   );
 
   const onSaveDraft = useCallback(() => {
-    if (!draft) return;
+    if (!draft || unsafeNumber) return;
     setSaving(true);
     setSaveError(null);
     // Name authority, three cases:
@@ -2160,7 +2168,7 @@ export function SopEditor() {
       .then(() => close(savedName))
       .catch((e: unknown) => setSaveError(message(e)))
       .finally(() => setSaving(false));
-  }, [draft, editingName, close]);
+  }, [draft, editingName, close, unsafeNumber]);
 
   const editorHandlers = draft
     ? {
@@ -2222,6 +2230,7 @@ export function SopEditor() {
         <DraftSidebar
           draft={draft}
           saving={saving}
+          unsafeNumber={unsafeNumber}
           saveError={saveError}
           selectedStep={selectedStep}
           selectedTrigger={selectedTrigger}
@@ -2249,7 +2258,7 @@ export function SopEditor() {
             onRemoveStep={editorHandlers.onRemoveStep}
             onMoveStep={editorHandlers.onMoveStep}
           />
-          {draftGraph ? (
+          {draftGraph && !unsafeNumber ? (
             <SopCanvas
               draft={draft}
               graph={draftGraph}

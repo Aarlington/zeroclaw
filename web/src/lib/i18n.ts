@@ -1234,6 +1234,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'sops.layer_visual': 'Visual',
     'sops.layer_fields': 'Fields',
     'sops.save': 'Save',
+    'sops.unsafe_number': 'A number in this procedure may have been rounded. Saving and draft backups are paused. Check the original value in the source before editing.',
     'sops.cancel': 'Cancel',
     'sops.editor_title': 'Edit SOP',
     'sops.field_name': 'Name',

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { planSopSave, sopErrorText } from './sopSavePlan.ts';
+import { hasUnsafeSopNumber, planSopSave, sopErrorText } from './sopSavePlan.ts';
 
 test('a draft that was never loaded from disk is a create', () => {
   assert.deepEqual(planSopSave(null, 'deploy-prod'), { kind: 'create' });
@@ -65,4 +65,23 @@ test('an error that is not an API envelope is passed through untouched', () => {
 
 test('a non-Error rejection is stringified rather than dropped', () => {
   assert.equal(sopErrorText('boom'), 'boom');
+});
+
+test('a description edit cannot safely rewrite a rounded argument or pinned sample', () => {
+  for (const payload of [
+    '{"args":{"items":[{"id":9007199254740993}]}}',
+    '{"args":{},"pinned":[-9007199254740993]}',
+    '{"args":{"id":9007199254740992}}',
+    '{"args":{"n":1e400}}',
+  ]) {
+    const draft = { description: 'Edited', steps: [{ calls: [JSON.parse(payload)] }] };
+    assert.equal(hasUnsafeSopNumber(draft), true);
+  }
+});
+
+test('both safe boundaries, fractional arguments and string IDs remain writable', () => {
+  const args = { id: '9007199254740993', amount: 0.125, levels: [null, true, -9007199254740991] };
+  const draft = { steps: [{ calls: [{ args, pinned: { id: 9007199254740991 } }] }] };
+  assert.equal(hasUnsafeSopNumber(draft), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(draft)), draft);
 });

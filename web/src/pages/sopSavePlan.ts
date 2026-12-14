@@ -31,6 +31,19 @@ export function planSopSave(editingName: string | null, draftName: string): SopS
 }
 
 /**
+ * A full draft is sent even for a description-only edit. JSON.parse can
+ * round an integer before the editor sees it. The rounded integer still
+ * falls outside the safe range. JSON.stringify also writes infinity as null.
+ */
+export function hasUnsafeSopNumber(value: unknown): boolean {
+  if (typeof value === 'number') {
+    return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value));
+  }
+  if (value === null || typeof value !== 'object') return false;
+  return Object.values(value).some(hasUnsafeSopNumber);
+}
+
+/**
  * Turn a failed SOP request into something worth showing an author.
  *
  * The SOP routes answer with `{"error": "..."}` rather than the structured
