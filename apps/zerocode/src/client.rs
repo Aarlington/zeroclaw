@@ -4806,6 +4806,8 @@ pub struct ModelStats {
     pub model: String,
     pub cost_usd: f64,
     pub total_tokens: u64,
+    /// Absent on older daemons. Preserve the difference from a reported zero.
+    pub unpriced_tokens: Option<u64>,
     pub request_count: usize,
 }
 

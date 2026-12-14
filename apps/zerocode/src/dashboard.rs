@@ -1504,53 +1504,75 @@ impl Dashboard {
             ),
         ];
 
-        // By-period breakdown (day / month / quarter / YTD) for the user's
-        // account — mirrors a typical CLI report. Paid vs free tokens make the
-        // split explicit (free models contribute $0).
+        // Show total usage and the subset with no recorded price.
         if !self.cost_periods.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 crate::i18n::t("zc-dashboard-section-by-period"),
                 theme::heading_style(),
             )));
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {:<10} {:>12} {:>12} {:>12} {:>7}",
-                    crate::i18n::t("zc-dashboard-col-period"),
-                    crate::i18n::t("zc-dashboard-col-cost"),
-                    crate::i18n::t("zc-dashboard-col-paid-tok"),
-                    crate::i18n::t("zc-dashboard-col-free-tok"),
-                    crate::i18n::t("zc-dashboard-col-reqs")
-                ),
-                theme::dim_style(),
-            )));
-            for (label, summary) in &self.cost_periods {
-                let (paid_tok, free_tok) =
-                    summary.by_model.values().fold((0u64, 0u64), |(p, f), m| {
-                        if m.cost_usd > 0.0 {
-                            (p + m.total_tokens, f)
-                        } else {
-                            (p, f + m.total_tokens)
-                        }
-                    });
-                let cost_style = if summary.session_cost_usd > 0.0 {
-                    theme::accent_style()
+            let headers = [
+                crate::i18n::t("zc-dashboard-col-period"),
+                crate::i18n::t("zc-dashboard-col-cost"),
+                crate::i18n::t("zc-dashboard-col-total-tok"),
+                crate::i18n::t("zc-dashboard-col-unpriced-tok"),
+                crate::i18n::t("zc-dashboard-col-reqs"),
+            ];
+            let rows: Vec<_> = self
+                .cost_periods
+                .iter()
+                .map(|(label, summary)| {
+                    [
+                        label.clone(),
+                        format!("{:.4}", summary.session_cost_usd),
+                        format_tokens(summary.total_tokens),
+                        period_unpriced_tokens(summary)
+                            .map(format_tokens)
+                            .unwrap_or_else(|| "—".into()),
+                        summary.request_count.to_string(),
+                    ]
+                })
+                .collect();
+            let widths: [usize; 5] = std::array::from_fn(|i| {
+                std::iter::once(&headers)
+                    .chain(&rows)
+                    .map(|row| crate::display_width::display_width(&row[i]))
+                    .max()
+                    .unwrap_or_default()
+            });
+            // If a translated period label makes the table too wide, put the
+            // period above its values and keep the numeric columns together.
+            let separate_period = widths.iter().sum::<usize>() + 6 > usize::from(inner.width);
+            for (row_index, row) in std::iter::once(&headers).chain(&rows).enumerate() {
+                let heading = row_index == 0;
+                let styles = if heading {
+                    [theme::dim_style(); 5]
                 } else {
-                    theme::success_style()
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {label:<10}"), theme::body_style()),
-                    Span::styled(format!("{:>12.4}", summary.session_cost_usd), cost_style),
-                    Span::styled(
-                        format!("{:>12}", format_tokens(paid_tok)),
+                    [
+                        theme::body_style(),
+                        theme::body_style(),
                         theme::accent_style(),
-                    ),
-                    Span::styled(
-                        format!("{:>12}", format_tokens(free_tok)),
-                        theme::success_style(),
-                    ),
-                    Span::styled(format!("{:>7}", summary.request_count), theme::dim_style()),
-                ]));
+                        theme::body_style(),
+                        theme::dim_style(),
+                    ]
+                };
+                let mut spans = vec![Span::raw("  ")];
+                if separate_period {
+                    lines.push(Line::from(Span::styled(format!("  {}", row[0]), styles[0])));
+                } else {
+                    spans.push(Span::styled(
+                        padded_status_label(&row[0], widths[0]),
+                        styles[0],
+                    ));
+                    spans.push(Span::raw(" "));
+                }
+                for i in 1..row.len() {
+                    if i > 1 {
+                        spans.push(Span::raw(" "));
+                    }
+                    spans.push(Span::styled(period_column(&row[i], widths[i]), styles[i]));
+                }
+                lines.push(Line::from(spans));
             }
         }
 
@@ -2818,6 +2840,27 @@ fn format_relative_time(epoch_secs: i64) -> String {
     }
 }
 
+fn period_column(value: &str, width: usize) -> String {
+    let padding = width.saturating_sub(crate::display_width::display_width(value));
+    format!("{}{value}", " ".repeat(padding))
+}
+
+// Only count tokens the ledger marks as unpriced. Older daemons can omit
+// this field. A zero dollar amount alone says nothing about the rate.
+fn period_unpriced_tokens(summary: &CostSummaryResult) -> Option<u64> {
+    let mut total = 0u64;
+    let mut unpriced = 0u64;
+    for model in summary.by_model.values() {
+        let missing = model.unpriced_tokens?;
+        if missing > model.total_tokens {
+            return None;
+        }
+        total = total.checked_add(model.total_tokens)?;
+        unpriced = unpriced.checked_add(missing)?;
+    }
+    (total == summary.total_tokens).then_some(unpriced)
+}
+
 fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
@@ -3658,6 +3701,89 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cost_period_keeps_amounts_together_on_a_narrow_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (writer, _receiver) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(writer),
+        )));
+        let mut dashboard = Dashboard::new(rpc, "test", false);
+        let summary: CostSummaryResult = serde_json::from_value(serde_json::json!({
+            "session_cost_usd": 1.25, "daily_cost_usd": 1.25, "monthly_cost_usd": 1.25,
+            "total_tokens": 19, "request_count": 1,
+            "by_model": {"test": {"model":"test", "total_tokens":19,
+                "cost_usd":1.25, "request_count":1,"unpriced_tokens":2}}
+        }))
+        .unwrap();
+        dashboard.cost = Some(summary.clone());
+        let label = "A deliberately long translated period label";
+        dashboard.cost_periods.push((label.into(), summary));
+        let mut terminal = Terminal::new(TestBackend::new(60, 25)).unwrap();
+        terminal
+            .draw(|frame| dashboard.draw_cost(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..25)
+            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let index = rows.iter().position(|row| row.contains(label)).unwrap();
+        let cells: Vec<_> = rows[index + 1]
+            .trim_matches('│')
+            .split_whitespace()
+            .collect();
+        assert_eq!(cells, ["1.2500", "19", "2", "1"]);
+    }
+
+    #[test]
+    fn period_columns_align_wide_labels_by_terminal_cells() {
+        assert_eq!(period_column("単価不明 tok", 12), "単価不明 tok");
+        assert_eq!(period_column("总 tok", 8), "  总 tok");
+        assert_eq!(period_column("long", 2), "long");
+    }
+
+    #[test]
+    fn period_tokens_use_reported_pricing_even_when_model_cost_is_zero_or_mixed() {
+        let mut wire = serde_json::json!({
+            "session_cost_usd": 0.01, "daily_cost_usd": 0.01, "monthly_cost_usd": 0.01,
+            "total_tokens": 70, "request_count": 4,
+            "by_model": {
+                "mixed": {"model": "mixed", "cost_usd": 0.01, "total_tokens": 55,
+                          "unpriced_tokens": 5, "request_count": 2},
+                "unknown": {"model": "unknown", "cost_usd": 0.0, "total_tokens": 12,
+                            "unpriced_tokens": 12, "request_count": 1},
+                "free": {"model": "free", "cost_usd": 0.0, "total_tokens": 3,
+                         "unpriced_tokens": 0, "request_count": 1}
+            }
+        });
+        let count = |value| period_unpriced_tokens(&serde_json::from_value(value).unwrap());
+        assert_eq!(count(wire.clone()), Some(17));
+
+        wire["by_model"]["unknown"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unpriced_tokens");
+        assert_eq!(count(wire), None);
+    }
+
+    #[test]
+    fn period_tokens_distinguish_empty_missing_and_inconsistent_breakdowns() {
+        let mut wire = serde_json::json!({
+            "session_cost_usd": 0.0, "daily_cost_usd": 0.0, "monthly_cost_usd": 0.0,
+            "total_tokens": 0, "request_count": 0
+        });
+        let count = |value| period_unpriced_tokens(&serde_json::from_value(value).unwrap());
+        assert_eq!(count(wire.clone()), Some(0));
+        wire["total_tokens"] = serde_json::json!(1);
+        assert_eq!(count(wire.clone()), None);
+        wire["by_model"] = serde_json::json!({
+            "m": {"model": "m", "cost_usd": 0.0, "total_tokens": 1,
+                  "unpriced_tokens": 2, "request_count": 1}
+        });
+        assert_eq!(count(wire), None);
+    }
 
     #[test]
     fn cost_period_windows_start_at_utc_midnight_like_the_tracker() {
