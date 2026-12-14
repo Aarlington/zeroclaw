@@ -19,6 +19,34 @@ use zeroclaw_config::schema::CacheTtl;
 const TEMPERATURE_DEFAULT: f64 = 1.0;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
+/// The native service uses the public catalog. A proxy owns its own model IDs.
+pub(crate) fn custom_catalog_url(base: &str) -> anyhow::Result<Option<reqwest::Url>> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() || base == BASE_URL {
+        return Ok(None);
+    }
+    let mut url = reqwest::Url::parse(base).context("invalid Anthropic endpoint")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && url.query().is_none(),
+        "invalid Anthropic catalog endpoint"
+    );
+    if url.host_str().map(|host| host.trim_end_matches('.'))
+        == reqwest::Url::parse(BASE_URL)?.host_str()
+    {
+        return Ok(None);
+    }
+    url.path_segments_mut()
+        .map_err(|_| anyhow::Error::msg("invalid Anthropic catalog base"))?
+        .pop_if_empty()
+        .extend(["v1", "models"]);
+    Ok(Some(url))
+}
+
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
 /// structural check so this adapter and the pre-dispatch resolvability count
 /// cannot drift apart on what an image may weigh (see
@@ -2638,6 +2666,81 @@ impl AnthropicModelProvider {
         self.base_url.trim_end_matches('/') == BASE_URL
     }
 
+    async fn list_proxy_models(&self, url: reqwest::Url, key: &str) -> anyhow::Result<Vec<String>> {
+        use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
+        use std::collections::BTreeSet;
+
+        #[derive(Deserialize)]
+        struct Model {
+            id: String,
+        }
+
+        #[derive(Deserialize)]
+        struct Page {
+            data: Vec<Model>,
+            #[serde(default)]
+            has_more: bool,
+            last_id: Option<String>,
+        }
+
+        // Catalog requests carry the alias credential. Never forward it to a
+        // redirect target or follow a server-supplied pagination URL.
+        let client = zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(
+            Client::builder().redirect(reqwest::redirect::Policy::none()),
+            "model_provider.anthropic",
+        )?
+        .build()?;
+        let mut ids = BTreeSet::new();
+        let mut cursors = BTreeSet::new();
+        let mut after = None;
+        let mut remaining = MAX_MODELS_RESPONSE_BYTES;
+        for _ in 0..32 {
+            let mut request = client
+                .get(url.clone())
+                .header("anthropic-version", "2023-06-01");
+            if let Some(cursor) = after {
+                request = request.query(&[("after_id", cursor)]);
+            }
+            let response = self
+                .apply_auth(request, key, false, &[])
+                .send()
+                .await
+                .map_err(|error| error.without_url())?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "Anthropic catalog HTTP {}",
+                response.status().as_u16()
+            );
+            let bytes = read_body_capped(response, remaining)
+                .await
+                .map_err(|_| anyhow::Error::msg("could not read bounded Anthropic catalog"))?;
+            remaining -= u64::try_from(bytes.len())?;
+            let page: Page =
+                serde_json::from_slice(&bytes).context("invalid Anthropic catalog page")?;
+            for model in page.data {
+                let id = model.id.trim();
+                anyhow::ensure!(
+                    !id.is_empty() && !id.contains(char::is_control),
+                    "invalid Anthropic model ID"
+                );
+                ids.insert(id.to_owned());
+            }
+            if !page.has_more {
+                return Ok(ids.into_iter().collect());
+            }
+            let cursor = page
+                .last_id
+                .filter(|id| !id.trim().is_empty())
+                .context("missing Anthropic catalog cursor")?;
+            anyhow::ensure!(
+                cursors.insert(cursor.clone()),
+                "repeated Anthropic catalog cursor"
+            );
+            after = Some(cursor);
+        }
+        anyhow::bail!("Anthropic catalog page limit exceeded")
+    }
+
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.anthropic",
@@ -3441,6 +3544,16 @@ impl ModelProvider for AnthropicModelProvider {
     }
 
     async fn list_models(&self) -> anyhow::Result<Vec<String>> {
+        if let Some(key) = self.credential.as_deref()
+            && let Some(url) = custom_catalog_url(&self.base_url)?
+        {
+            return tokio::time::timeout(
+                std::time::Duration::from_secs(self.timeout_secs),
+                self.list_proxy_models(url, key),
+            )
+            .await
+            .context("Anthropic catalog request timed out")?;
+        }
         // Anthropic's /v1/models requires a credential. Onboard pulls the
         // catalog from models.dev before the user has entered a key.
         crate::models_dev::list_models_for("anthropic").await
@@ -4524,6 +4637,49 @@ data: {\"type\":\"message_stop\"}\n\n";
             .build();
         assert!(p.credential.is_some());
         assert_eq!(p.credential.as_deref(), Some("anthropic-test-credential"));
+    }
+
+    #[tokio::test]
+    async fn custom_catalog_refuses_redirects_and_incomplete_pages() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let provider = AnthropicModelProvider::builder("proxy")
+            .credential(Some("sk-cp-fixture"))
+            .base_url(&server.uri())
+            .build();
+        for (response, count, reason) in [
+            (
+                ResponseTemplate::new(302).insert_header("location", "/elsewhere"),
+                1,
+                "302",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{"id":"a"}], "has_more":true
+                })),
+                1,
+                "missing",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{"id":"a"}], "has_more":true, "last_id":"a"
+                })),
+                2,
+                "repeated",
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let error = provider.list_models().await.unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(server.received_requests().await.unwrap().len(), count);
+            server.reset().await;
+        }
     }
 
     #[test]

@@ -1527,7 +1527,16 @@ fn create_model_provider_inner(
     if let Some(key_value) = key {
         let is_custom =
             provider_kind.starts_with("custom:") || provider_kind.starts_with("anthropic-custom:");
-        let has_custom_url = api_url.map(str::trim).filter(|u| !u.is_empty()).is_some();
+        // A typed Anthropic proxy may issue keys with another vendor's prefix.
+        // Match only the configured alias, never a family default or a URL
+        // inherited from unrelated runtime options.
+        let has_custom_url = api_url.is_some_and(|url| !url.trim().is_empty())
+            || (provider_kind == "anthropic"
+                && config
+                    .and_then(|cfg| cfg.providers.models.find(raw_name, alias))
+                    .and_then(|base| base.uri.as_deref())
+                    .filter(|uri| Some(*uri) == options.provider_api_url.as_deref())
+                    .is_some_and(|uri| matches!(anthropic::custom_catalog_url(uri), Ok(Some(_)))));
         if !is_custom
             && !has_custom_url
             && let Some(likely_model_provider) = check_api_key_prefix(provider_kind, key_value)
@@ -2816,6 +2825,54 @@ model = "{MODEL}"
     fn factory_openrouter() {
         assert!(create_model_provider("openrouter", Some("provider-test-credential")).is_ok());
         assert!(create_model_provider("openrouter", None).is_ok());
+    }
+
+    #[test]
+    fn anthropic_alias_keeps_prefix_check_for_the_native_service() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        for uri in [
+            None,
+            Some(" "),
+            Some("https://api.anthropic.com/"),
+            Some("https://API.ANTHROPIC.COM:443"),
+            Some("https://api.anthropic.com./"),
+        ] {
+            config
+                .providers
+                .models
+                .ensure("anthropic", "native")
+                .unwrap()
+                .uri = uri.map(str::to_owned);
+            let options = provider_runtime_options_for_alias(&config, "anthropic", "native");
+            let result = create_model_provider_for_alias(
+                &config,
+                "anthropic",
+                "native",
+                Some("sk-cp-fixture"),
+                &options,
+            );
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("prefix mismatch")
+            );
+        }
+        let unrelated = ModelProviderRuntimeOptions {
+            provider_api_url: Some("https://proxy.example.invalid".into()),
+            ..Default::default()
+        };
+        assert!(
+            create_model_provider_for_alias(
+                &config,
+                "anthropic",
+                "native",
+                Some("sk-cp-fixture"),
+                &unrelated,
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -2846,6 +2846,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_models_refreshes_only_the_custom_anthropic_alias() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let catalog = || {
+            Mock::given(method("GET"))
+                .and(path("/proxy/anthropic/v1/models"))
+                .and(header("x-api-key", "sk-cp-fixture"))
+                .and(header("anthropic-version", "2023-06-01"))
+        };
+        catalog()
+            .and(query_param("after_id", "zeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "alpha"}, {"id": "zeta"}], "has_more": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        catalog()
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "zeta"}], "has_more": true, "last_id": "zeta"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
+        let entry = config
+            .providers
+            .models
+            .ensure("anthropic", "proxy")
+            .unwrap();
+        entry.uri = Some(format!("{}/proxy/anthropic/", server.uri()));
+        entry.api_key = Some("sk-cp-fixture".into());
+        persist_model_cache(&config, "anthropic.other", &["keep".into()]).unwrap();
+        run_models(&config, Some("anthropic.proxy"), false, false)
+            .await
+            .unwrap();
+        server.verify().await;
+        let path = tmp.path().join("state").join(MODEL_CACHE_FILE);
+        let saved = std::fs::read(&path).unwrap();
+        let cache: zeroclaw_config::schema::ModelCacheState =
+            serde_json::from_slice(&saved).unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.entries[0].model_provider, "anthropic.other");
+        assert_eq!(cache.entries[0].models, ["keep"]);
+        assert_eq!(cache.entries[1].model_provider, "anthropic.proxy");
+        assert_eq!(cache.entries[1].models, ["alpha", "zeta"]);
+
+        server.reset().await;
+        catalog()
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            run_models(&config, Some("anthropic"), false, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        server.verify().await;
+
+        server.reset().await;
+        catalog()
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "updated"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        run_models(&config, None, false, false).await.unwrap();
+        let cache: zeroclaw_config::schema::ModelCacheState = serde_json::from_slice(
+            &std::fs::read(tmp.path().join("state").join(MODEL_CACHE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache.entries[1].models, ["updated"]);
+    }
+
+    #[tokio::test]
     async fn run_models_targeted_refresh_fails_when_cache_write_fails() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
