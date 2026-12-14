@@ -10,7 +10,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -187,21 +188,27 @@ async function runIframeInChromium(
     stderr += String(chunk);
   });
 
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const observed = await Promise.race([
+    return await Promise.race([
       resultPromise,
-      new Promise<never>((_, reject) =>
-        setTimeout(
+      new Promise<never>((_, reject) => {
+        child.once("error", reject);
+        child.once("close", () => reject(new Error(`Chromium exited before reporting the result. stderr=${stderr}`)));
+        timer = setTimeout(
           () => reject(new Error(`Chromium did not report Canvas iframe result within 20s. stderr=${stderr}`)),
           20000,
-        ),
-      ),
+        );
+      }),
     ]);
-    return observed;
   } finally {
+    clearTimeout(timer);
     child.kill("SIGKILL");
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    rmSync(dir, { recursive: true, force: true });
+    // Windows can retain profile handles briefly after the browser exits.
+    await closed;
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
