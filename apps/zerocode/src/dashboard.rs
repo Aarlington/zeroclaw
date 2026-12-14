@@ -811,12 +811,34 @@ impl Dashboard {
                     .name
                     .as_deref()
                     .unwrap_or(&s.session_id[..8.min(s.session_id.len())]);
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{agent:<12}"), theme::accent_style()),
-                    Span::styled(name, theme::body_style()),
-                    Span::styled(format!("  msgs:{} ", s.message_count), theme::dim_style()),
-                    Span::styled(&s.last_activity, theme::dim_style()),
-                ]))
+                // Clipping the last digit changes the apparent count. Reclaim
+                // padding first, then omit metadata if the count cannot fit.
+                let mut count = format!("  msgs:{}", s.message_count);
+                let width = usize::from(area.width.saturating_sub(2));
+                let name = Span::styled(name, theme::body_style());
+                let mut alias = Span::styled(format!("{agent:<12}"), theme::accent_style());
+                let needed = name.width() + count.len();
+                if alias.width() + needed > width && agent.chars().count() < 12 {
+                    alias.content = format!("{agent} ").into();
+                }
+                let used = alias.width() + needed;
+                let mut row = Line::from(vec![alias, name]);
+                if used <= width {
+                    count.push(' ');
+                    row.push_span(Span::styled(count, theme::dim_style()));
+                    // The daemon supplies RFC 3339. Keep a complete date when
+                    // there is no room for the time and offset.
+                    let remaining = width.saturating_sub(used + 1);
+                    let activity = s.last_activity.as_str();
+                    if activity.len() <= remaining {
+                        row.push_span(Span::styled(activity, theme::dim_style()));
+                    } else if let Some((date, _)) = activity.split_once('T')
+                        && date.len() <= remaining
+                    {
+                        row.push_span(Span::styled(date, theme::dim_style()));
+                    }
+                }
+                ListItem::new(row)
             })
             .collect();
 
@@ -3684,6 +3706,51 @@ mod tests {
                 .all(|(_, _, to)| to == "2026-10-13T01:24:00+00:00")
         );
         assert!(windows[2].0.ends_with('4'), "{}", windows[2].0);
+    }
+
+    #[tokio::test]
+    async fn session_list_never_displays_a_partial_message_count() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(writer_tx),
+        )));
+        let mut dashboard = Dashboard::new(rpc, "local:/daemon.sock", false);
+        let activity = "2026-01-02T03:04:05+00:00";
+        dashboard.sessions.push(SessionEntry {
+            session_id: "session-1".into(),
+            session_key: "key-1".into(),
+            created_at: String::new(),
+            last_activity: activity.into(),
+            message_count: 1234,
+            agent_alias: Some("default".into()),
+            channel_id: None,
+            name: Some("東京大阪京都駅前".into()),
+        });
+        dashboard.session_state.select(Some(0));
+        let mut draw = |width, detail_open| {
+            dashboard.detail_open = detail_open;
+            let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+            terminal
+                .draw(|frame| dashboard.draw_sessions(frame, frame.area()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (1..dashboard.list_area.width - 1)
+                .map(|x| buffer[(x, 1)].symbol())
+                .collect::<String>()
+        };
+        let split = draw(80, true);
+        assert!(split.trim_end().ends_with("msgs:1234"), "{split}");
+        assert!(split.replace(' ', "").contains("東京大阪京都駅前"));
+        let narrow = draw(72, true);
+        assert!(!narrow.contains("msgs:"), "{narrow}");
+        assert!(narrow.contains("default"));
+        let date_only = draw(104, true);
+        assert!(date_only.ends_with("msgs:1234 2026-01-02"), "{date_only}");
+        let full = draw(80, false);
+        assert!(full.contains(&format!("msgs:1234 {activity}")), "{full}");
+        assert!(full.starts_with("default     東"));
     }
 
     #[tokio::test]
