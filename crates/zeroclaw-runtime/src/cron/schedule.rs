@@ -17,7 +17,7 @@ pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result
                 let timezone = chrono_tz::Tz::from_str(tz_name)
                     .with_context(|| format!("Invalid IANA timezone: {tz_name}"))?;
                 let localized_from = from.with_timezone(&timezone);
-                let next_local = cron.after(&localized_from).next().ok_or_else(|| {
+                let next_local = next_local_run(&cron, &localized_from).ok_or_else(|| {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -32,7 +32,7 @@ pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result
                 // Default to OS local timezone so schedules match user
                 // expectations instead of always using UTC.
                 let local_from = from.with_timezone(&chrono::Local);
-                let next_local = cron.after(&local_from).next().ok_or_else(|| {
+                let next_local = next_local_run(&cron, &local_from).ok_or_else(|| {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -64,6 +64,38 @@ pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result
             })
         }
     }
+}
+
+// Advance the wall clock independently of offset changes. A zoned cron
+// iterator can replay a past instant inside the repeated hour. Resolve each
+// wall time once, skipping gaps and taking the earlier instant in a fold.
+fn next_local_run<Tz: chrono::TimeZone>(
+    cron: &CronExprSchedule,
+    from: &DateTime<Tz>,
+) -> Option<DateTime<Tz>> {
+    use chrono::{LocalResult, Offset};
+
+    let zone = from.timezone();
+    // UTC here is a transition-free calendar for the local fields only.
+    let wall = from.naive_utc().checked_add_offset(from.offset().fix())?;
+    // The iterator advances its starting point by one second internally.
+    wall.checked_add_signed(ChronoDuration::seconds(1))?;
+    cron.after(&wall.and_utc()).find_map(|slot| {
+        let next = match zone.from_local_datetime(&slot.naive_utc()) {
+            LocalResult::None => return None,
+            LocalResult::Single(value) => value,
+            // Some local zone implementations also report an ambiguity at
+            // the first unambiguous second. Reject offsets that map back to
+            // a different wall time before comparing the two instants.
+            LocalResult::Ambiguous(a, b) => [a, b]
+                .into_iter()
+                .filter(|t| {
+                    zone.from_utc_datetime(&t.naive_utc()).naive_local() == slot.naive_utc()
+                })
+                .min()?,
+        };
+        (next > *from).then_some(next)
+    })
 }
 
 pub fn validate_schedule(schedule: &Schedule, now: DateTime<Utc>) -> Result<()> {
@@ -132,6 +164,29 @@ mod tests {
                 "America/New_York",
                 "2025-11-02T05:30:00Z",
                 "2025-11-03T06:30:00Z",
+            ),
+            // The clock has already returned to 01:00. Neither occurrence
+            // of today's 01:30 is eligible now: its first instant is past.
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2025-11-02T06:00:00Z",
+                "2025-11-03T06:30:00Z",
+            ),
+            // A per-second rule must advance past the entire repeated hour.
+            (
+                "* * * * * *",
+                "America/New_York",
+                "2025-11-02T05:59:59Z",
+                "2025-11-02T07:00:00Z",
+            ),
+            // Keep a later valid time the same day. Lord Howe repeats only
+            // half an hour, from 01:30 through 01:59.
+            (
+                "45 1,2 * * *",
+                "Australia/Lord_Howe",
+                "2025-04-05T15:05:00Z",
+                "2025-04-05T16:15:00Z",
             ),
             (
                 "0 9 * * *",
