@@ -45,7 +45,7 @@ Tests for plain functions sit next to the code they cover and end in `.logic.tes
 - use the `@/` alias only in `import type` statements;
 - avoid JSX and TypeScript syntax that type stripping can't remove, such as enums and constructor parameter properties.
 
-Tests that need the alias at runtime, JSX, or a DOM stub use another name and run under `jiti`, listed explicitly in a `test:*` script. CI runs `npm run test:logic` in the Web Permission Tests job, with most of the dashboard's other test scripts.
+List tests that need JSX or runtime path aliases explicitly in a `test:*` script. Use `node scripts/run-web-test.mjs src/path/to/example.test.ts` from `web/`. Each file runs in its own Node process. Vite resolves imports through the TypeScript paths so the component and the test share one copy of each React context on Windows. The runner keeps lazy imports available until the tests finish. Plain TypeScript fixtures that need transformation alone can still use `jiti`. CI runs `npm run test:logic` in the Web Permission Tests job, with most of the dashboard's other test scripts.
 
 ## CI and release builds
 
