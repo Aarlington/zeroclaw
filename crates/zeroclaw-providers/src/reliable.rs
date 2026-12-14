@@ -1934,6 +1934,10 @@ pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&To
             &mut accumulated.cached_input_tokens,
             usage.cached_input_tokens,
         ),
+        (
+            &mut accumulated.cache_creation_input_tokens,
+            usage.cache_creation_input_tokens,
+        ),
     ] {
         if let Some(value) = value {
             *target = Some(target.unwrap_or(0).saturating_add(value));
@@ -5845,7 +5849,7 @@ mod tests {
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
-                    cache_creation_input_tokens: None,
+                    cache_creation_input_tokens: Some(if attempt == 0 { 2 } else { 3 }),
                 }),
                 reasoning_content: None,
             })
@@ -6238,11 +6242,13 @@ mod tests {
         let accepted = accounted.response.usage.expect("accepted usage");
         assert_eq!(accepted.input_tokens, Some(10));
         assert_eq!(accepted.output_tokens, Some(5));
+        assert_eq!(accepted.cache_creation_input_tokens, Some(3));
         let rejected = accounted
             .rejected_attempt_usage
             .expect("rejected usage sidecar");
         assert_eq!(rejected.input_tokens, Some(10));
         assert_eq!(rejected.output_tokens, Some(5));
+        assert_eq!(rejected.cache_creation_input_tokens, Some(2));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
@@ -7168,6 +7174,7 @@ mod tests {
         let usage = response.usage.expect("combined usage is retained");
         assert_eq!(usage.input_tokens, Some(20));
         assert_eq!(usage.output_tokens, Some(10));
+        assert_eq!(usage.cache_creation_input_tokens, Some(5));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
