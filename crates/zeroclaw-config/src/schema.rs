@@ -16896,7 +16896,7 @@ pub enum CronShellOutputFormat {
 }
 
 /// Schedule variant for declarative cron jobs.
-#[derive(Debug, Clone, Serialize, Deserialize, zeroclaw_macros::ConfigEnum)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CronScheduleDecl {
@@ -16910,6 +16910,12 @@ pub enum CronScheduleDecl {
     Every { every_ms: u64 },
     /// One-shot at an RFC 3339 timestamp.
     At { at: String },
+}
+
+// Every variant carries fields. The property writer must deserialize the
+// tagged table as a unit rather than treating its discriminator as the value.
+impl HasPropKind for CronScheduleDecl {
+    const PROP_KIND: PropKind = PropKind::Object;
 }
 
 impl Default for CronScheduleDecl {

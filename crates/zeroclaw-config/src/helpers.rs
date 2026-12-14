@@ -574,7 +574,7 @@ fn parse_prop_value(value_str: &str, kind: PropKind) -> anyhow::Result<toml::Val
                 );
                 anyhow::Error::msg(format!("invalid JSON array of objects: {e}"))
             })?;
-            json_to_toml(v).ok_or_else(|| {
+            json_to_toml(v)?.ok_or_else(|| {
                 reject(
                     "object_array_nulls",
                     ::serde_json::json!({"kind": "object_array", "reason": "all-null"}),
@@ -601,7 +601,7 @@ fn parse_prop_value(value_str: &str, kind: PropKind) -> anyhow::Result<toml::Val
                 );
                 anyhow::bail!("Object field requires a JSON object; got {v}");
             }
-            json_to_toml(v).ok_or_else(|| {
+            json_to_toml(v)?.ok_or_else(|| {
                 reject(
                     "object_nulls",
                     ::serde_json::json!({"kind": "object", "reason": "all-null"}),
@@ -633,7 +633,7 @@ fn parse_memory_grant_array(value_str: &str) -> anyhow::Result<toml::Value> {
     if trimmed.starts_with('[') {
         let value: serde_json::Value = serde_json::from_str(trimmed)
             .map_err(|e| anyhow::Error::msg(format!("invalid JSON memory grant array: {e}")))?;
-        return json_to_toml(value)
+        return json_to_toml(value)?
             .ok_or_else(|| anyhow::Error::msg("JSON memory grant array contained only nulls"));
     }
 
@@ -649,34 +649,40 @@ fn parse_memory_grant_array(value_str: &str) -> anyhow::Result<toml::Value> {
 
 /// Walk a `serde_json::Value` into a `toml::Value`, dropping any `null`s
 /// (TOML has no null; absence of a key conveys `Option::None`).
-fn json_to_toml(v: serde_json::Value) -> Option<toml::Value> {
-    match v {
+fn json_to_toml(v: serde_json::Value) -> anyhow::Result<Option<toml::Value>> {
+    Ok(match v {
         serde_json::Value::Null => None,
         serde_json::Value::Bool(b) => Some(toml::Value::Boolean(b)),
         serde_json::Value::String(s) => Some(toml::Value::String(s)),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Some(toml::Value::Integer(i))
-            } else if let Some(u) = n.as_u64() {
-                // TOML integers are i64; clamp pathological u64 values.
-                Some(toml::Value::Integer(i64::try_from(u).unwrap_or(i64::MAX)))
+            } else if n.is_u64() {
+                // Refuse the whole write rather than persisting a different integer.
+                anyhow::bail!("invalid value: integer exceeds the TOML signed 64-bit range");
             } else {
                 n.as_f64().map(toml::Value::Float)
             }
         }
-        serde_json::Value::Array(items) => Some(toml::Value::Array(
-            items.into_iter().filter_map(json_to_toml).collect(),
-        )),
+        serde_json::Value::Array(items) => {
+            let mut array = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(value) = json_to_toml(item)? {
+                    array.push(value);
+                }
+            }
+            Some(toml::Value::Array(array))
+        }
         serde_json::Value::Object(map) => {
             let mut table = toml::map::Map::new();
             for (k, val) in map {
-                if let Some(tv) = json_to_toml(val) {
+                if let Some(tv) = json_to_toml(val)? {
                     table.insert(k, tv);
                 }
             }
             Some(toml::Value::Table(table))
         }
-    }
+    })
 }
 
 pub fn validate_alias_key(key: &str) -> Result<(), String> {
@@ -1043,6 +1049,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(narrow.threshold, f32::MAX);
+    }
+
+    #[test]
+    fn object_integer_overflow_rejects_the_whole_property_write() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Example {
+            rows: Vec<std::collections::BTreeMap<String, u64>>,
+        }
+        let mut target = Example { rows: Vec::new() };
+        let write = |target: &mut Example, value: &str| {
+            serde_set_prop(
+                target,
+                "example",
+                "example.rows",
+                value,
+                PropKind::ObjectArray,
+                false,
+            )
+        };
+        write(
+            &mut target,
+            r#"[null,{"limit":9223372036854775807,"absent":null}]"#,
+        )
+        .unwrap();
+        assert_eq!(target.rows.len(), 1);
+        assert_eq!(target.rows[0].len(), 1);
+        assert_eq!(target.rows[0]["limit"], i64::MAX as u64);
+        let before = target.rows.clone();
+        let err = write(
+            &mut target,
+            r#"[{"limit":1},{"limit":9223372036854775808}]"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("TOML signed 64-bit range"));
+        assert_eq!(target.rows, before);
     }
 
     #[test]

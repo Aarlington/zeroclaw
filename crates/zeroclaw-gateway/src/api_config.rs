@@ -1593,6 +1593,29 @@ pub async fn handle_prop_delete(
     }
 }
 
+// The generic display string is TOML. Both the form and conditional PATCH
+// need the tagged JSON representation of the current schedule.
+fn schedule_json(
+    config: &zeroclaw_config::schema::Config,
+    path: &str,
+) -> Result<Option<serde_json::Value>, ConfigApiError> {
+    let Some(alias) = path
+        .strip_prefix("cron.")
+        .and_then(|p| p.strip_suffix(".schedule"))
+    else {
+        return Ok(None);
+    };
+    config
+        .cron
+        .get(alias)
+        .map(|job| serde_json::to_value(&job.schedule))
+        .transpose()
+        .map_err(|_| {
+            ConfigApiError::new(ConfigApiCode::InternalError, "Cannot encode cron schedule")
+                .with_path(path)
+        })
+}
+
 pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> Response {
     let config = state.config.read().clone();
     let prefix = q.prefix.as_deref();
@@ -1602,7 +1625,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
     // sqlite, etc. Keeps the form scoped to relevant inputs only.
     let excluded = field_visibility::excluded_paths(&config, prefix.unwrap_or(""));
 
-    let entries: Vec<ListEntry> = config
+    let entries = config
         .prop_fields()
         .into_iter()
         .filter(|info| match prefix {
@@ -1616,12 +1639,16 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             let value = if is_sensitive {
                 None
             } else {
-                Some(serde_json::Value::String(info.display_value.clone()))
+                let text = schedule_json(&config, &info.name)?.map_or_else(
+                    || info.display_value.clone(),
+                    |schedule| schedule.to_string(),
+                );
+                Some(serde_json::Value::String(text))
             };
             let section = section_for_path(&info.name).map(|s| s.as_str());
             let enum_variants = info.enum_variants.map(|f| f()).unwrap_or_default();
             let is_env_overridden = config.prop_is_env_overridden(&info.name);
-            ListEntry {
+            Ok(ListEntry {
                 path: info.name,
                 category: info.category.to_string(),
                 kind: prop_kind_wire(info.kind),
@@ -1634,9 +1661,13 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                 section,
                 tab: info.tab.label(),
                 multiline: info.multiline,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, ConfigApiError>>();
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(err) => return error_response(err),
+    };
 
     let drifted = compute_drift(&config).await;
     axum::Json(ListResponse { entries, drifted }).into_response()
@@ -3043,7 +3074,23 @@ pub async fn handle_patch(
                     Ok(s) => s,
                     Err(e) => return error_response(e.with_path(&path).with_op_index(idx)),
                 };
-                if actual_str != want_str {
+                let matches = match schedule_json(&working, &path) {
+                    Ok(Some(actual)) => {
+                        // Omitted and null time zones both mean the default. Keep
+                        // every other member in the comparison, including the tag.
+                        let mut expected = want;
+                        if actual.get("tz").is_some()
+                            && expected.is_object()
+                            && expected.get("tz").is_none()
+                        {
+                            expected["tz"] = serde_json::Value::Null;
+                        }
+                        actual == expected
+                    }
+                    Ok(None) => actual_str == want_str,
+                    Err(err) => return error_response(err.with_op_index(idx)),
+                };
+                if !matches {
                     return error_response(
                         ConfigApiError::new(
                             ConfigApiCode::ValidationFailed,
@@ -5079,6 +5126,129 @@ mod tests {
             revision_before,
             "the published revision must not advance on a refused migration"
         );
+    }
+
+    #[tokio::test]
+    async fn declarative_schedule_round_trips_through_patch_disk_and_form_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.cron.insert(
+            "daily".into(),
+            zeroclaw_config::schema::CronJobDecl {
+                command: Some("date".into()),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let path = "cron.daily.schedule";
+        let mut prior = serde_json::json!({"kind":"cron","expr":""});
+        for next in [
+            serde_json::json!({"kind":"cron","expr":"0 9 * * *","tz":"UTC"}),
+            serde_json::json!({"kind":"every","every_ms":60000}),
+            serde_json::json!({"kind":"at","at":"2030-01-01T09:00:00Z"}),
+            serde_json::json!({"kind":"cron","expr":"0 10 * * *","tz":null}),
+        ] {
+            let ops = serde_json::json!([
+                {"op":"test","path":"/cron/daily/schedule","value":prior},
+                {"op":"replace","path":path,"value":next},
+                {"op":"test","path":path,"value":next}
+            ]);
+            let (status, body) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    axum::Json(ops),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["saved"], true);
+            let written = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let reloaded = zeroclaw_config::migration::migrate_to_current(&written).unwrap();
+            assert_eq!(
+                serde_json::to_value(&reloaded.cron["daily"].schedule).unwrap(),
+                next
+            );
+            let (status, list) = response_json(
+                handle_list(
+                    State(state.clone()),
+                    Query(ListQuery {
+                        prefix: Some("cron.daily".into()),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let field = list["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["path"] == path)
+                .unwrap();
+            assert_eq!(field["kind"], "object");
+            let shown: serde_json::Value =
+                serde_json::from_str(field["value"].as_str().unwrap()).unwrap();
+            assert_eq!(shown, next);
+            prior = shown;
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_schedule_patch_preserves_disk_and_live_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.cron.insert(
+            "daily".into(),
+            zeroclaw_config::schema::CronJobDecl {
+                command: Some("date".into()),
+                schedule: zeroclaw_config::schema::CronScheduleDecl::Every { every_ms: 60000 },
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let path = tmp.path().join("config.toml");
+        let before = std::fs::read(&path).unwrap();
+        let state = test_state(config);
+        for (op, value) in [
+            ("test", serde_json::json!({"kind":"every","every_ms":60000})),
+            (
+                "test",
+                serde_json::json!({"kind":"every","every_ms":90000,"extra":true}),
+            ),
+            ("replace", serde_json::json!("0 9 * * *")),
+            ("replace", serde_json::json!({"kind":"every"})),
+            ("replace", serde_json::json!({"kind":"unknown"})),
+            (
+                "replace",
+                serde_json::json!({"kind":"every","every_ms":u64::MAX}),
+            ),
+        ] {
+            let ops = serde_json::json!([
+                {"op":"replace","path":"cron.daily.schedule","value":{"kind":"every","every_ms":90000}},
+                {"op":op,"path":"cron.daily.schedule","value":value}
+            ]);
+            let (status, body) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    axum::Json(ops),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["op_index"], 1, "{body}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(
+                serde_json::to_value(&state.config.read().cron["daily"].schedule).unwrap(),
+                serde_json::json!({"kind":"every","every_ms":60000})
+            );
+        }
     }
 
     #[tokio::test]

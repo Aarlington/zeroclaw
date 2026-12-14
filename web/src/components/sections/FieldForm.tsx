@@ -387,6 +387,24 @@ function defaultInputValue(entry: ListResponseEntry): string {
 }
 
 function parseInput(entry: ListResponseEntry, raw: string): unknown {
+  if (entry.kind === "object" && /^cron\.[^.]+\.schedule$/.test(entry.path)) {
+    // Keep invalid text intact for the API's field-specific type error.
+    // In particular, JSON null would request a reset and large intervals
+    // can round silently when JavaScript parses a number.
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (!value || typeof value !== "object" || Array.isArray(value)) return raw;
+      if ("every_ms" in value) {
+        // The gateway requires an integer token. A decimal or exponent can
+        // round to a safe integer before Number.isSafeInteger sees it.
+        const unquoted = raw.replace(/"(?:[^"\\]|\\.)*"/g, "");
+        if (!Number.isSafeInteger(value.every_ms) || /\d[.eE]/.test(unquoted)) return raw;
+      }
+      return value;
+    } catch {
+      return raw;
+    }
+  }
   switch (rendererFor(entry)) {
     case "bool":
       return raw === "true";
