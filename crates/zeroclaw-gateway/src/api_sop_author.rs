@@ -47,7 +47,21 @@ pub async fn handle_sops_list(State(state): State<AppState>, headers: HeaderMap)
     }
     let (dir, mode) = sops_dir_and_mode(&state);
     let sops = zeroclaw_runtime::sop::load_sops_from_directory(&dir, mode);
-    Json(serde_json::json!({ "sops": sops })).into_response()
+    // A config edit can precede the engine reload. Report each limit from
+    // its owner. Listing definitions must still work without an available engine.
+    let configured = state.config.read().sop.max_concurrent_total;
+    let applied = state.sop_engine.as_ref().and_then(|engine| {
+        engine
+            .try_lock()
+            .ok()
+            .map(|guard| guard.config().max_concurrent_total)
+    });
+    Json(serde_json::json!({
+        "sops": sops,
+        "configured_max_concurrent_total": configured,
+        "applied_max_concurrent_total": applied,
+    }))
+    .into_response()
 }
 
 pub async fn handle_sop_trigger_sources(
@@ -1195,6 +1209,41 @@ mod tests {
             Arc::new(zeroclaw_memory::NoneMemory::new("none")),
         )));
         (tmp, state)
+    }
+
+    #[tokio::test]
+    async fn list_reports_configured_and_applied_limits_separately() {
+        let (_tmp, mut state) = manual_run_state(manual_execute_sop(None));
+        let applied = 2;
+        state.sop_engine = Some(Arc::new(Mutex::new(SopEngine::new(SopConfig {
+            max_concurrent_total: applied,
+            ..SopConfig::default()
+        }))));
+
+        let mut next = state.config.read().clone();
+        let configured = 8;
+        next.sop.max_concurrent_total = configured;
+        state.config_authority.publish_for_test(next);
+
+        let response = handle_sops_list(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["sops"][0]["name"], "nightly");
+        assert_eq!(data["configured_max_concurrent_total"], configured);
+        assert_eq!(data["applied_max_concurrent_total"], applied);
+
+        state.sop_engine = None;
+        let response = handle_sops_list(State(state), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let offline: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(offline["sops"], data["sops"]);
+        assert_eq!(offline["configured_max_concurrent_total"], configured);
+        assert_eq!(
+            offline.get("applied_max_concurrent_total"),
+            Some(&serde_json::Value::Null)
+        );
     }
 
     /// A dashboard run drives the SOP through the headless driver, which has no

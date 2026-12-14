@@ -11,6 +11,15 @@
 
 Run state and audit history are separate surfaces. See [Background work lifecycle](../architecture/background-work-lifecycle.md) for lifecycle ownership, cancellation, and restart semantics.
 
+## Check the global run limit
+
+`GET /api/sops` returns the SOP definitions in `sops` and two limits for the whole daemon.
+
+- `configured_max_concurrent_total` is the current gateway setting. It can change before the engine reloads.
+- `applied_max_concurrent_total` is the limit the running SOP engine enforces. It is `null` if the engine is absent or its lock is unavailable. Retry the request if the engine is busy.
+
+For example, if the configured limit is 8 and the applied limit is 2, all SOPs still share two execution slots. A higher `max_concurrent` on one SOP cannot raise that limit. Neither value tells you how many slots are free.
+
 ## Event flow
 
 ```mermaid
