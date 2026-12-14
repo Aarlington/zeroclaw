@@ -71,8 +71,9 @@ pub struct OpenAiCompatibleModelProvider {
     /// Whether this model_provider supports OpenAI-style native tool calling.
     /// When false, tools are injected into the system prompt as text.
     native_tool_calling: bool,
-    /// HTTP request timeout in seconds for LLM API calls. Default: 120.
-    timeout_secs: u64,
+    /// Only an explicit override can raise the streaming idle bound.
+    timeout_secs: Option<u64>,
+    default_request_timeout_secs: u64,
     /// Extra HTTP headers to include in all API requests.
     extra_headers: std::collections::HashMap<String, String>,
     /// Optional reasoning effort for GPT-5/Codex-compatible backends.
@@ -538,6 +539,7 @@ pub struct OpenAiCompatibleBuilder {
     /// `None` preserves the default derived from `merge_system_into_user`.
     native_tool_calling_override: Option<bool>,
     timeout_secs: Option<u64>,
+    default_request_timeout_secs: u64,
     extra_headers: std::collections::HashMap<String, String>,
     reasoning_effort: Option<String>,
     /// Set to `true` by
@@ -682,9 +684,13 @@ impl OpenAiCompatibleBuilder {
         self.with_native_tools(false)
     }
 
-    /// Override the HTTP request timeout for LLM API calls. Values of 0
-    /// are ignored (the default 120 s is kept) so a stray `Some(0)` from
-    /// config cannot silently disable the safety timeout.
+    /// Set the family default for requests without a streaming response.
+    pub(crate) fn default_request_timeout_secs(mut self, secs: u64) -> Self {
+        self.default_request_timeout_secs = secs;
+        self
+    }
+
+    /// A zero override cannot disable the family timeout.
     pub fn timeout_secs(mut self, timeout_secs: u64) -> Self {
         if timeout_secs > 0 {
             self.timeout_secs = Some(timeout_secs);
@@ -885,7 +891,8 @@ impl OpenAiCompatibleBuilder {
             user_agent: self.user_agent,
             native_tool_calling,
             merge_system_into_user,
-            timeout_secs: self.timeout_secs.unwrap_or(120),
+            timeout_secs: self.timeout_secs,
+            default_request_timeout_secs: self.default_request_timeout_secs,
             extra_headers: self.extra_headers,
             reasoning_effort: self.reasoning_effort,
             reasoning_effort_passthrough: self.reasoning_effort_passthrough,
@@ -931,6 +938,7 @@ impl OpenAiCompatibleModelProvider {
             merge_system_into_user_preserve_native: false,
             native_tool_calling_override: None,
             timeout_secs: None,
+            default_request_timeout_secs: zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS,
             extra_headers: std::collections::HashMap::new(),
             reasoning_effort: None,
             reasoning_effort_passthrough: false,
@@ -1020,8 +1028,17 @@ impl OpenAiCompatibleModelProvider {
         (result, true)
     }
 
+    fn request_timeout_secs(&self) -> u64 {
+        self.timeout_secs
+            .unwrap_or(self.default_request_timeout_secs)
+    }
+
+    fn stream_idle_bound(&self) -> crate::StreamIdleBound {
+        crate::stream_idle_timeout(self.timeout_secs.unwrap_or_default())
+    }
+
     fn http_client(&self) -> Client {
-        let timeout = self.timeout_secs;
+        let timeout = self.request_timeout_secs();
         let has_user_agent = self.user_agent.is_some();
         let has_extra_headers = !self.extra_headers.is_empty();
         let has_tls_cert = self.tls_ca_cert_pem.is_some();
@@ -1105,9 +1122,7 @@ impl OpenAiCompatibleModelProvider {
         let has_extra_headers = !self.extra_headers.is_empty();
         let has_tls_cert = self.tls_ca_cert_pem.is_some();
         let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
-        let read_timeout_secs = super::stream_idle_timeout(self.timeout_secs)
-            .duration()
-            .as_secs();
+        let read_timeout_secs = self.stream_idle_bound().duration().as_secs();
 
         if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
             let mut headers = HeaderMap::new();
@@ -4147,6 +4162,10 @@ impl OpenAiCompatibleModelProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAiCompatibleModelProvider {
+    fn default_timeout_secs(&self) -> u64 {
+        self.default_request_timeout_secs
+    }
+
     fn supports_exact_request_replay(
         &self,
         request: ProviderChatRequest<'_>,
@@ -4966,7 +4985,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
             let url = provider.chat_completions_url();
             let client = provider.streaming_http_client();
-            let idle_timeout = super::stream_idle_timeout(provider.timeout_secs);
+            let idle_timeout = provider.stream_idle_bound();
             let auth_header = provider.auth_header.clone();
             let credential = match provider.resolve_credential().await {
                 Ok(credential) => credential,
@@ -5173,7 +5192,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
             let url = provider.chat_completions_url();
             let client = provider.streaming_http_client();
-            let idle_timeout = super::stream_idle_timeout(provider.timeout_secs);
+            let idle_timeout = provider.stream_idle_bound();
             let auth_header = provider.auth_header.clone();
             let credential = match provider.resolve_credential().await {
                 Ok(credential) => credential,
@@ -5327,7 +5346,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
             let url = provider.chat_completions_url();
             let client = provider.streaming_http_client();
-            let idle_timeout = super::stream_idle_timeout(provider.timeout_secs);
+            let idle_timeout = provider.stream_idle_bound();
             let auth_header = provider.auth_header.clone();
             let credential = match provider.resolve_credential().await {
                 Ok(credential) => credential,
@@ -16720,7 +16739,22 @@ mod tests {
     #[test]
     fn default_timeout_is_120s() {
         let p = make_model_provider("test", "https://example.com", None);
-        assert_eq!(p.timeout_secs, 120);
+        assert_eq!(p.request_timeout_secs(), 120);
+    }
+
+    #[test]
+    fn family_request_default_does_not_extend_stream_silence() {
+        for (configured, request, idle) in [(0, 600, 300), (120, 120, 300), (420, 420, 420)] {
+            let provider = OpenAiCompatibleModelProvider::builder("local")
+                .display_name("local")
+                .base_url("http://127.0.0.1:11434")
+                .auth_style(AuthStyle::Bearer)
+                .default_request_timeout_secs(600)
+                .timeout_secs(configured)
+                .build();
+            assert_eq!(provider.request_timeout_secs(), request);
+            assert_eq!(provider.stream_idle_bound().duration().as_secs(), idle);
+        }
     }
 
     #[test]
@@ -16898,7 +16932,7 @@ mod tests {
             .auth_style(AuthStyle::Bearer)
             .timeout_secs(300)
             .build();
-        assert_eq!(p.timeout_secs, 300);
+        assert_eq!(p.request_timeout_secs(), 300);
     }
 
     #[test]

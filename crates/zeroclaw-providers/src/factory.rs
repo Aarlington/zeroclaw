@@ -1384,6 +1384,7 @@ fn build_ollama_compat_provider(
         .display_name("Ollama")
         .base_url(&base_url)
         .canonical_base_url(OLLAMA_COMPAT_DEFAULT_URL)
+        .default_request_timeout_secs(crate::ollama::TIMEOUT_SECS_DEFAULT)
         .credential(ollama_key)
         .auth_style(AuthStyle::Bearer)
         .vision(true)
@@ -3457,6 +3458,55 @@ mod tests {
             ]
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_alias_uses_family_timeout_only_when_unset() {
+        use tokio::io::AsyncReadExt;
+        use tokio::time::{Duration, Instant, timeout};
+
+        let _guard = crate::RuntimeProxyTestGuard::acquire().await;
+        for (configured, expected) in [(None, 600), (Some(120), 120), (Some(720), 720)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = zeroclaw_config::schema::Config::default();
+            let entry = config.providers.models.ensure("ollama", "local").unwrap();
+            entry.uri = Some(format!("http://{}", listener.local_addr().unwrap()));
+            entry.timeout_secs = configured;
+            let opts = crate::provider_runtime_options_for_alias(&config, "ollama", "local");
+            let provider =
+                crate::create_model_provider_for_alias(&config, "ollama", "local", None, &opts)
+                    .unwrap();
+
+            // Start the timer on a real HTTP call. Pause time only after the
+            // socket is connected so clock jumps cannot race the dial.
+            let earliest = Instant::now();
+            let call = provider.chat_with_system(None, "hello", "local", None);
+            tokio::pin!(call);
+            let mut socket = tokio::select! {
+                result = &mut call => panic!("request failed before reaching the fixture: {result:?}"),
+                connected = listener.accept() => connected.unwrap().0,
+            };
+            let mut byte = [0];
+            tokio::select! {
+                result = &mut call => panic!("request ended before the body wait: {result:?}"),
+                read = socket.read_exact(&mut byte) => { read.unwrap(); },
+            }
+            tokio::time::pause();
+            let latest = Instant::now();
+            let result = timeout(Duration::from_secs(800), call).await.unwrap();
+            let end = Instant::now();
+            tokio::time::resume();
+            assert!(result.is_err());
+            // The request timer started between the first poll and the read.
+            // Allow one second for rounding in the timer wheel.
+            let deadline = Duration::from_secs(expected);
+            assert!(
+                end >= earliest + deadline && end <= latest + deadline + Duration::from_secs(1),
+                "{configured:?}: expired after {:?}",
+                end - earliest
+            );
+            assert_eq!(provider.default_timeout_secs(), 600);
+        }
     }
 
     #[test]

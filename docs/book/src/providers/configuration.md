@@ -610,6 +610,10 @@ model = "llama3.1"
 uri = "http://host.docker.internal:11434"
 ```
 
+Non-streaming requests use a 600-second timeout by default. Set `timeout_secs`
+to override it. Streams allow 300 seconds between reads unless you set a
+higher value. This idle limit does not cap the total duration of a stream.
+
 Ollama-specific optional fields are `num_ctx`, `num_predict`, and `temperature_override`.
 
 ### Hailo-Ollama
